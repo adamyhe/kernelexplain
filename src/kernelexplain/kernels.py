@@ -1,7 +1,7 @@
 """Exact closed-form Integrated Gradients and DeepLIFT attribution for kernel machines.
 
-Vectorized into batched BLAS GEMMs across queries/references with seamless NumPy (CPU)
-and CuPy (CUDA GPU) dispatch.
+Vectorized into batched BLAS GEMMs across queries/references with seamless NumPy (CPU),
+Numba (parallel CPU), and CuPy (CUDA GPU) dispatch.
 """
 
 from __future__ import annotations
@@ -11,7 +11,14 @@ from typing import Any, Literal
 import numpy as np
 
 from kernelexplain.adapters import to_kernel_model
-from kernelexplain.backend import BackendName, get_xp_and_erfcx, resolve_backend, to_host
+from kernelexplain.backend import (
+    BackendName,
+    ResolvedBackend,
+    get_xp_and_erfcx,
+    numba_available,
+    resolve_backend,
+    to_host,
+)
 from kernelexplain.ir import KernelModel, KernelSpec
 
 ExplainMethod = Literal["ig", "deeplift"]
@@ -63,35 +70,91 @@ def _rbf_ig_integrals_xp(
 ) -> tuple[Any, Any]:
     """Batched exact closed-form Gaussian path integrals ``(I0, I1)`` of shape ``(B, n_sv)``.
 
-    Uses clamped branchless ``erfcx`` (zero overflow/underflow, zero GPU-CPU syncs)
-    when ``gamma * A >= 1e-7``, and exact exponential-moment expansion when ``gamma * A < 1e-7``.
+    Evaluates only two ``erfcx(|z0|)`` / ``erfcx(|z1|)`` calls per element across all
+    three sign regimes (zero overflow/underflow). On NumPy CPU, skips the small-regime
+    expansion when unused and evaluates ``exp(-gamma * kappa)`` only on crossing entries.
     """
     ga = gamma * a_vec  # (B,)
     small_mask = ga < 1e-7  # (B,)
-    ga_safe = xp.where(small_mask, 1.0, ga)  # (B,)
-    a_safe = xp.where(small_mask, 1.0, a_vec)  # (B,)
 
-    # Big-regime exact erfcx path (computed branchlessly on clamped non-negative args)
-    s_ga = xp.sqrt(ga_safe)[:, None]  # (B, 1)
-    mu = b_mat / (2.0 * a_safe[:, None])  # (B, n_sv)
+    if xp is np:
+        # Pure-NumPy CPU path: avoid redundant work across regimes
+        n_b, n_sv = b_mat.shape
+        i0 = np.empty((n_b, n_sv), dtype=np.float64)
+        i1 = np.empty((n_b, n_sv), dtype=np.float64)
+
+        has_small = bool(np.any(small_mask))
+        has_big = not bool(np.all(small_mask))
+
+        if has_big:
+            big_idx = np.flatnonzero(~small_mask)
+            a_b = a_vec[big_idx]
+            ga_b = ga[big_idx]
+            b_b = b_mat[big_idx]
+            c_b = c_mat[big_idx]
+            kr_b = k_r[big_idx]
+            kx_b = k_x[big_idx]
+
+            s_ga = np.sqrt(ga_b)[:, None]
+            mu = b_b / (2.0 * a_b[:, None])
+            z0 = s_ga * mu
+            z1 = s_ga * (1.0 + mu)
+
+            ez0 = erfcx_fn(np.abs(z0))
+            ez1 = erfcx_fn(np.abs(z1))
+
+            kr_ez0 = kr_b * ez0
+            kx_ez1 = kx_b * ez1
+            val = np.empty_like(kr_ez0)
+            pos = z0 >= 0.0
+            neg = z1 <= 0.0
+            mid = (~pos) & (~neg)
+
+            val[pos] = kr_ez0[pos] - kx_ez1[pos]
+            val[neg] = kx_ez1[neg] - kr_ez0[neg]
+            if np.any(mid):
+                a_col = np.broadcast_to(a_b[:, None], b_b.shape)
+                kappa_mid = np.maximum(c_b[mid] - (b_b[mid] * b_b[mid]) / (4.0 * a_col[mid]), 0.0)
+                val[mid] = 2.0 * np.exp(-gamma * kappa_mid) - kr_ez0[mid] - kx_ez1[mid]
+
+            i0_b = (_SQRT_PI_HALF / s_ga) * val
+            i1_b = (kr_b - kx_b) / (2.0 * ga_b[:, None]) - mu * i0_b
+            i0[big_idx] = i0_b
+            i1[big_idx] = i1_b
+
+        if has_small:
+            sm_idx = np.flatnonzero(small_mask)
+            p1, p2, p3, p4 = _phi_exp_moments_xp(gamma * b_mat[sm_idx], np)
+            ga_col = ga[sm_idx, None]
+            kr_s = k_r[sm_idx]
+            i0[sm_idx] = kr_s * (p1 - ga_col * p3)
+            i1[sm_idx] = kr_s * (p2 - ga_col * p4)
+
+        return i0, i1
+
+    # CuPy GPU path: branchless, zero host-device syncs, only 2 erfcx calls per element
+    ga_safe = xp.where(small_mask, 1.0, ga)
+    a_safe = xp.where(small_mask, 1.0, a_vec)
+
+    s_ga = xp.sqrt(ga_safe)[:, None]
+    mu = b_mat / (2.0 * a_safe[:, None])
     kappa = xp.maximum(c_mat - (b_mat * b_mat) / (4.0 * a_safe[:, None]), 0.0)
     z0 = s_ga * mu
     z1 = s_ga * (1.0 + mu)
 
-    ez0_pos = erfcx_fn(xp.maximum(z0, 0.0))
-    ez1_pos = erfcx_fn(xp.maximum(z1, 0.0))
-    ez0_neg = erfcx_fn(xp.maximum(-z0, 0.0))
-    ez1_neg = erfcx_fn(xp.maximum(-z1, 0.0))
+    ez0 = erfcx_fn(xp.abs(z0))
+    ez1 = erfcx_fn(xp.abs(z1))
 
-    val_pos = k_r * ez0_pos - k_x * ez1_pos
-    val_neg = k_x * ez1_neg - k_r * ez0_neg
-    val_mid = 2.0 * xp.exp(-gamma * kappa) - k_r * ez0_neg - k_x * ez1_pos
+    kr_ez0 = k_r * ez0
+    kx_ez1 = k_x * ez1
+    val_pos = kr_ez0 - kx_ez1
+    val_neg = kx_ez1 - kr_ez0
+    val_mid = 2.0 * xp.exp(-gamma * kappa) - kr_ez0 - kx_ez1
 
     pref = _SQRT_PI_HALF / s_ga
     i0_big = pref * xp.where(z0 >= 0.0, val_pos, xp.where(z1 <= 0.0, val_neg, val_mid))
     i1_big = (k_r - k_x) / (2.0 * ga_safe[:, None]) - mu * i0_big
 
-    # Small-regime exact exponential-moment path (error O((gamma*A)^2) < 1e-14)
     u = gamma * b_mat
     p1, p2, p3, p4 = _phi_exp_moments_xp(u, xp)
     ga_col = ga[:, None]
@@ -175,7 +238,7 @@ def _laplacian_ig_batch_cpu(
     z_x: np.ndarray,
     z_r: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact piecewise-linear interval Integrated Gradients for Laplacian (L1) kernel."""
+    """Pure-NumPy exact piecewise-linear interval Integrated Gradients for Laplacian (L1)."""
     spec = km.kernel
     sv = km.support_vectors
     dc = km.dual_coef
@@ -239,6 +302,7 @@ def _explain_batch_linear_xp(
     gl_t: Any | None,
     gl_wt: Any | None,
     method: ExplainMethod,
+    resolved: ResolvedBackend,
     xp: Any,
     erfcx_fn: Any,
 ) -> tuple[Any, Any, Any]:
@@ -269,9 +333,48 @@ def _explain_batch_linear_xp(
     # 2. Laplacian (L1) kernel
     if spec.kind == "laplacian":
         if method == "ig":
-            a_cpu, fx_cpu, fr_cpu = _laplacian_ig_batch_cpu(km, to_host(z_x), to_host(z_r))
+            if resolved == "numba" or (resolved == "cupy" and numba_available()):
+                from kernelexplain.numba_backend import laplacian_ig_batch_numba
+
+                w_host = (
+                    np.ones(n_feat, dtype=np.float64)
+                    if spec.feature_weights is None
+                    else spec.feature_weights
+                )
+                a_cpu, fx_cpu, fr_cpu = laplacian_ig_batch_numba(
+                    spec.gamma,
+                    spec.scale,
+                    km.support_vectors,
+                    km.dual_coef,
+                    km.intercept,
+                    w_host,
+                    np.ascontiguousarray(to_host(z_x), dtype=np.float64),
+                    np.ascontiguousarray(to_host(z_r), dtype=np.float64),
+                )
+            else:
+                a_cpu, fx_cpu, fr_cpu = _laplacian_ig_batch_cpu(km, to_host(z_x), to_host(z_r))
             return xp.asarray(a_cpu), xp.asarray(fx_cpu), xp.asarray(fr_cpu)
-        # Batched DeepLIFT for L1 (chunked inside if needed)
+
+        if resolved == "numba":
+            from kernelexplain.numba_backend import laplacian_deeplift_batch_numba
+
+            w_host = (
+                np.ones(n_feat, dtype=np.float64)
+                if spec.feature_weights is None
+                else spec.feature_weights
+            )
+            return laplacian_deeplift_batch_numba(
+                spec.gamma,
+                spec.scale,
+                km.support_vectors,
+                km.dual_coef,
+                km.intercept,
+                w_host,
+                np.ascontiguousarray(z_x, dtype=np.float64),
+                np.ascontiguousarray(z_r, dtype=np.float64),
+            )
+
+        # Batched DeepLIFT for L1 on NumPy / CuPy
         dx = xp.abs(z_x[:, None, :] - sv[None, :, :])  # (B, n_sv, D)
         dr = xp.abs(z_r[:, None, :] - sv[None, :, :])
         if w_vec is not None:
@@ -330,26 +433,52 @@ def _explain_batch_linear_xp(
     b_mat = 2.0 * (xp.sum(z_r * w_delta, axis=1)[:, None] - (w_delta @ sv.T))
 
     if spec.kind == "rbf":
-        raw_k_r = k_r / spec.scale if spec.scale != 1.0 else k_r
-        raw_k_x = k_x / spec.scale if spec.scale != 1.0 else k_x
-        i0, i1 = _rbf_ig_integrals_xp(
-            spec.gamma, a_vec, b_mat, c_mat, raw_k_r, raw_k_x, xp, erfcx_fn
-        )
-        w0 = (-2.0 * spec.gamma * spec.scale) * i0
-        w1 = (-2.0 * spec.gamma * spec.scale) * i1
+        if resolved == "numba":
+            from kernelexplain.numba_backend import rbf_ig_weights_numba
+
+            w0, w1_dc = rbf_ig_weights_numba(
+                spec.gamma, spec.scale, a_vec, b_mat, c_mat, k_r, k_x, dc
+            )
+        else:
+            raw_k_r = k_r / spec.scale if spec.scale != 1.0 else k_r
+            raw_k_x = k_x / spec.scale if spec.scale != 1.0 else k_x
+            i0, i1 = _rbf_ig_integrals_xp(
+                spec.gamma, a_vec, b_mat, c_mat, raw_k_r, raw_k_x, xp, erfcx_fn
+            )
+            coef = -2.0 * spec.gamma * spec.scale
+            w0 = coef * i0
+            w1_dc = (coef * i1) @ dc.T
     else:
         assert gl_t is not None and gl_wt is not None
-        # Smooth radial kernels (rational_quadratic, matern): 1D scalar 32-pt GL over (B, n_sv)
-        w0 = xp.zeros((n_b, sv.shape[0]), dtype=xp.float64)
-        w1 = xp.zeros((n_b, sv.shape[0]), dtype=xp.float64)
-        a_col = a_vec[:, None]
-        for q_idx in range(32):
-            t_val = gl_t[q_idx]
-            wt_val = gl_wt[q_idx]
-            u_q = xp.maximum(a_col * (t_val * t_val) + b_mat * t_val + c_mat, 0.0)
-            _, gp_q = _kernel_g_and_deriv_xp(spec, u_q, xp)
-            w0 += (2.0 * wt_val) * gp_q
-            w1 += (2.0 * wt_val * t_val) * gp_q
+        if resolved == "numba":
+            from kernelexplain.numba_backend import radial_gl_weights_numba
+
+            w0, w1_dc = radial_gl_weights_numba(
+                spec.kind,
+                spec.scale,
+                spec.length_scale,
+                spec.alpha,
+                spec.nu,
+                a_vec,
+                b_mat,
+                c_mat,
+                dc,
+                gl_t,
+                gl_wt,
+            )
+        else:
+            # Smooth radial kernels (rational_quadratic, matern): 1D scalar 32-pt GL over (B, n_sv)
+            w0 = xp.zeros((n_b, sv.shape[0]), dtype=xp.float64)
+            w1 = xp.zeros((n_b, sv.shape[0]), dtype=xp.float64)
+            a_col = a_vec[:, None]
+            for q_idx in range(32):
+                t_val = gl_t[q_idx]
+                wt_val = gl_wt[q_idx]
+                u_q = xp.maximum(a_col * (t_val * t_val) + b_mat * t_val + c_mat, 0.0)
+                _, gp_q = _kernel_g_and_deriv_xp(spec, u_q, xp)
+                w0 += (2.0 * wt_val) * gp_q
+                w1 += (2.0 * wt_val * t_val) * gp_q
+            w1_dc = w1 @ dc.T
 
     attr = xp.empty((n_b, n_out, n_feat), dtype=xp.float64)
     for c in range(n_out):
@@ -357,7 +486,7 @@ def _explain_batch_linear_xp(
         dc_w0 = w0 * dc_c[None, :]  # (B, n_sv)
         term_r = xp.sum(dc_w0, axis=1, keepdims=True) * z_r
         term_sv = dc_w0 @ sv  # (B, D)
-        term_d = (w1 @ dc_c)[:, None] * delta
+        term_d = w1_dc[:, c : c + 1] * delta
         raw = (term_r - term_sv + term_d) * w_delta
         attr[:, c, :] = xp.where(active, raw, 0.0)
     return attr, f_x, f_r
@@ -434,9 +563,9 @@ def explain(
         attributions.
     output : {"auto", "margin", "probability"}
         Passed to :func:`~kernelexplain.adapters.from_sklearn`.
-    backend : {"auto", "numpy", "cupy"}
+    backend : {"auto", "numpy", "numba", "cupy"}
         Execution backend. ``"auto"`` uses CuPy GPU when available and the workload is
-        large enough to benefit from GPU launch, otherwise batched NumPy BLAS on CPU.
+        large enough, otherwise parallel Numba + BLAS on CPU (falling back to pure NumPy).
     batch_size : int
         Number of ``(query, ref)`` pairs processed per batched GEMM chunk.
     """
@@ -467,9 +596,9 @@ def explain(
     z_r_flat = km.transform_inputs(ref_3d.reshape(n_pairs, km.n_features))
     z_x_flat = np.repeat(z_x_all, n_ref, axis=0)
 
-    # Bound batch_size for 3D Laplacian DeepLIFT tensor (B, n_sv, D)
+    # Bound batch_size for 3D Laplacian DeepLIFT tensor (B, n_sv, D) on non-Numba backends
     eff_batch = batch_size
-    if km.kernel.kind == "laplacian" and method == "deeplift":
+    if km.kernel.kind == "laplacian" and method == "deeplift" and resolved != "numba":
         max_b = max(1, int(64_000_000 // max(1, km.n_support * km.n_features * 8)))
         eff_batch = min(eff_batch, max_b)
 
@@ -513,6 +642,7 @@ def explain(
             gl_t_xp,
             gl_wt_xp,
             method,
+            resolved,
             xp,
             erfcx_fn,
         )

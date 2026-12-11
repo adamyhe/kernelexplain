@@ -1,4 +1,4 @@
-"""Array backend dispatch (NumPy/SciPy CPU and optional CuPy CUDA GPU)."""
+"""Array backend dispatch (NumPy/SciPy CPU, Numba parallel CPU, and CuPy CUDA GPU)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ from typing import Any, Literal
 import numpy as np
 from scipy.special import erfcx as _scipy_erfcx
 
-BackendName = Literal["auto", "numpy", "cupy"]
+BackendName = Literal["auto", "numpy", "numba", "cupy"]
+ResolvedBackend = Literal["numpy", "numba", "cupy"]
 
 if "CUPY_CACHE_DIR" not in os.environ:
     _default_cupy_dir = Path.home() / ".cupy"
@@ -29,6 +30,13 @@ except Exception:  # noqa: BLE001  # pragma: no cover
     _cupy_erfcx = None
     _HAS_CUPY = False
 
+try:
+    import numba  # noqa: F401
+
+    _HAS_NUMBA = True
+except Exception:  # noqa: BLE001  # pragma: no cover
+    _HAS_NUMBA = False
+
 
 def cupy_available() -> bool:
     """Return True if CuPy is installed and a CUDA GPU is accessible."""
@@ -40,10 +48,22 @@ def cupy_available() -> bool:
         return False
 
 
-def resolve_backend(backend: BackendName, work_size: int = 0) -> Literal["numpy", "cupy"]:
-    """Resolve ``"auto" | "numpy" | "cupy"`` to a concrete backend."""
+def numba_available() -> bool:
+    """Return True if Numba is installed and importable."""
+    return _HAS_NUMBA
+
+
+def resolve_backend(backend: BackendName, work_size: int = 0) -> ResolvedBackend:
+    """Resolve ``"auto" | "numpy" | "numba" | "cupy"`` to a concrete backend."""
     if backend == "numpy":
         return "numpy"
+    if backend == "numba":
+        if not numba_available():
+            raise RuntimeError(
+                "backend='numba' requested, but Numba is unavailable. "
+                "Install with `pip install numba`."
+            )
+        return "numba"
     if backend == "cupy":
         if not cupy_available():
             raise RuntimeError(
@@ -54,11 +74,15 @@ def resolve_backend(backend: BackendName, work_size: int = 0) -> Literal["numpy"
     if backend == "auto":
         if cupy_available() and work_size >= 1_000_000:
             return "cupy"
+        if numba_available():
+            return "numba"
         return "numpy"
-    raise ValueError(f"Unknown backend: {backend!r}. Expected 'auto', 'numpy', or 'cupy'.")
+    raise ValueError(
+        f"Unknown backend: {backend!r}. Expected 'auto', 'numpy', 'numba', or 'cupy'."
+    )
 
 
-def get_xp_and_erfcx(resolved: Literal["numpy", "cupy"]) -> tuple[Any, Any]:
+def get_xp_and_erfcx(resolved: ResolvedBackend) -> tuple[Any, Any]:
     """Return ``(array_module, erfcx_func)`` for the resolved backend."""
     if resolved == "cupy":
         return cp, _cupy_erfcx

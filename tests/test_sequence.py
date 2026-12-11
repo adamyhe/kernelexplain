@@ -134,6 +134,30 @@ def test_protein_20aa_sequence_explain_and_ism() -> None:
     np.testing.assert_allclose(hyp.mean(axis=0), 0.0, atol=1e-12)
 
 
+@pytest.mark.parametrize(
+    ("alphabet", "seq"),
+    [
+        ("ACGT", "TTATATAAGGCCTCAGTCGCATGCGATCGTAA"),
+        ("ACDEFGHIKLMNPQRSTVWY", "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ"),
+    ],
+)
+def test_dinuc_shuffle_invariants_and_reproducibility(alphabet: str, seq: str) -> None:
+    from collections import Counter
+
+    shuf1 = ke.dinuc_shuffle(seq, alphabet=alphabet, n_shuffles=12, random_state=7)
+    shuf2 = ke.dinuc_shuffle(seq, alphabet=alphabet, n_shuffles=12, random_state=7)
+    assert shuf1 == shuf2
+    assert len(shuf1) == 12
+
+    ref_dinucs = Counter(seq[i : i + 2] for i in range(len(seq) - 1))
+    for s in shuf1:
+        assert len(s) == len(seq)
+        assert s[0] == seq[0]
+        assert s[-1] == seq[-1]
+        assert Counter(s[i : i + 2] for i in range(len(s) - 1)) == ref_dinucs
+    assert len(set(shuf1)) > 1
+
+
 def test_parity_with_harpe_svr_when_installed() -> None:
     harpe_svr = pytest.importorskip("harpe_svr")
     rng = np.random.default_rng(99)

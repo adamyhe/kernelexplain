@@ -12,7 +12,13 @@ from typing import Any, Literal
 import numpy as np
 
 from kernelexplain.adapters import to_kernel_model
-from kernelexplain.backend import BackendName, get_xp_and_erfcx, resolve_backend, to_host
+from kernelexplain.backend import (
+    BackendName,
+    get_xp_and_erfcx,
+    numba_available,
+    resolve_backend,
+    to_host,
+)
 from kernelexplain.ir import KernelModel
 from kernelexplain.kernels import (
     AttrSpace,
@@ -171,9 +177,15 @@ def dinuc_shuffle(
     a_size = len(alphabet)
     codes = encode_sequence(sequences, alphabet=alphabet)
     n_q, seq_len = codes.shape
-    shuf = np.empty((n_q, n_shuffles, seq_len), dtype=np.uint8)
-    for i in range(n_q):
-        shuf[i] = _dinuc_shuffle_single(codes[i], a_size, n_shuffles, rng)
+    if numba_available() and n_q > 0:
+        from kernelexplain.numba_backend import dinuc_shuffle_numba
+
+        seeds = rng.integers(1, (1 << 63) - 1, size=n_q, dtype=np.int64)
+        shuf = dinuc_shuffle_numba(codes, a_size, n_shuffles, seeds)
+    else:
+        shuf = np.empty((n_q, n_shuffles, seq_len), dtype=np.uint8)
+        for i in range(n_q):
+            shuf[i] = _dinuc_shuffle_single(codes[i], a_size, n_shuffles, rng)
 
     if isinstance(sequences, np.ndarray):
         return shuf
