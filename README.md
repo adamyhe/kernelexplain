@@ -82,11 +82,12 @@ For apples-to-apples **exact interventional Shapley values** ([`benchmarks/shapl
 ![Scaling benchmark](benchmarks/results/scaling_benchmark.png)
 ![Stiff-gamma accuracy benchmark](benchmarks/results/stiff_gamma_accuracy.png)
 
-Runnable real-world scripts in [`examples/`](examples/):
-- [`examples/breast_cancer_svc.py`](examples/breast_cancer_svc.py) — Calibrated RBF SVC pipeline (margin & Platt probability space, `2.2e-14` completeness).
-- [`examples/california_housing_svr.py`](examples/california_housing_svr.py) — ~10k-SV RBF SVR with `StandardScaler` + `log1p`/`expm1` target transform (`64.8 ms` CUDA vs `32.6 s` `unifiedig`).
-- [`examples/diabetes_gp_and_laplacian.py`](examples/diabetes_gp_and_laplacian.py) — ARD Matérn-1.5 `GaussianProcessRegressor` + exact `O(D log D)` Laplacian `KernelRidge`.
-- [`examples/dna_promoter_motifs.py`](examples/dna_promoter_motifs.py) — 40 bp DNA promoter motif recovery (`explain_sequence` + single-pass `ism_sequence`, **65× faster** than brute-force ISM).
+Executed example notebooks with figures in [`examples/`](examples/):
+- [`examples/01_method_comparison_and_or_xor.ipynb`](examples/01_method_comparison_and_or_xor.ipynb) — DeepLIFT/GkmExplain-style comparison of **IG vs. DeepLIFT vs. Exact Shapley vs. ISM vs. Grad×Input** on 2D `OR`/`AND`/`XOR` gates, an asymmetric 2-SV RBF landscape, a 6-feature clinical tabular saturation + synergy model (`3-way OR` biomarkers + `2-way AND` drug toxicity), and redundant vs. cooperative DNA motifs.
+- [`examples/02_breast_cancer_svc.ipynb`](examples/02_breast_cancer_svc.ipynb) — Calibrated RBF SVC pipeline (margin & Platt probability space, `2.2e-14` completeness, beeswarm plot, plus a real-world malignant tumor saturation case study where ISM drops by >1,200× and Grad×Input by >4,700×).
+- [`examples/03_california_housing_svr.ipynb`](examples/03_california_housing_svr.ipynb) — ~10k-SV RBF SVR with `StandardScaler` + `log1p`/`expm1` target transform (`62 ms` CUDA vs `22.7 s` `unifiedig`), California coastal location attribution map, and income dependence plot.
+- [`examples/04_diabetes_gp_and_laplacian.ipynb`](examples/04_diabetes_gp_and_laplacian.ipynb) — ARD Matérn-1.5 `GaussianProcessRegressor` (ARD $1/\ell_j$ vs. exact IG) + exact `O(D log D)` Laplacian `KernelRidge` (IG, DeepLIFT, & Shapley).
+- [`examples/05_dna_promoter_motifs.ipynb`](examples/05_dna_promoter_motifs.ipynb) — 40 bp DNA promoter motif recovery (`explain_sequence` uniform & 20× `dinuc_shuffle`, full `[4×40]` single-pass `ism_sequence` heatmap, and TF-MoDISco hypothetical matrix).
 
 ## References
 
