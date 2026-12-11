@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kernelexplain"
+version = "0.1.0"
+description = "Exact closed-form Integrated Gradients, DeepLIFT, and single-pass ISM for kernel SVMs, SVRs, Kernel Ridge, and Gaussian Processes."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "kernelexplain contributors" },
+]
+keywords = [
+    "explainable-ai",
+    "interpretability",
+    "svm",
+    "svr",
+    "kernel-methods",
+    "gaussian-process",
+    "integrated-gradients",
+    "deeplift",
+    "bioinformatics",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+]
+
+[project.optional-dependencies]
+sklearn = [
+    "scikit-learn>=1.3",
+]
+gpu = [
+    "cupy-cuda12x>=13.0",
+]
+dev = [
+    "scikit-learn>=1.3",
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kernelexplain"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

@@ -1,0 +1,204 @@
+"""Tests for scikit-learn adapters (SVR, SVC, KRR, GPR, Pipelines, TransformedTargetRegressor)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from sklearn.compose import TransformedTargetRegressor
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import (
+    RBF,
+    ConstantKernel,
+    DotProduct,
+    Matern,
+    RationalQuadratic,
+    WhiteKernel,
+)
+from sklearn.kernel_ridge import KernelRidge
+from sklearn.multiclass import OneVsRestClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import MinMaxScaler, RobustScaler, StandardScaler
+from sklearn.svm import SVC, SVR, NuSVC, NuSVR
+
+import kernelexplain as ke
+
+
+def _make_reg_data(n: int = 100, d: int = 6, seed: int = 0):
+    rng = np.random.default_rng(seed)
+    x = rng.normal(2.0, 1.5, size=(n, d))
+    y = np.sin(x[:, 0]) + 0.5 * x[:, 1] * x[:, 2] - 0.8 * x[:, 3] + rng.normal(0, 0.1, n)
+    return x, y
+
+
+@pytest.mark.parametrize("kernel", ["linear", "rbf", "poly", "sigmoid"])
+@pytest.mark.parametrize("method", ["ig", "deeplift"])
+def test_sklearn_svr_and_nusvr_exact_completeness(kernel: str, method: str) -> None:
+    x, y = _make_reg_data()
+    for est in [
+        SVR(kernel=kernel, C=5.0, gamma="scale", degree=3, coef0=0.5),
+        NuSVR(kernel=kernel, C=5.0, nu=0.5, gamma="scale", degree=3, coef0=0.5),
+    ]:
+        est.fit(x[:80], y[:80])
+        km = ke.from_sklearn(est)
+        x_te = x[80:90]
+        np.testing.assert_allclose(km.predict(x_te), est.predict(x_te), rtol=1e-11, atol=1e-11)
+
+        ref = x[:80].mean(axis=0)
+        phi = ke.explain(est, x_te, reference=ref, method=method)
+        expected_delta = est.predict(x_te) - est.predict(ref[None, :])[0]
+        np.testing.assert_allclose(phi.sum(axis=1), expected_delta, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("scaler_cls", [StandardScaler, MinMaxScaler, RobustScaler])
+def test_sklearn_pipeline_scaler_folding(scaler_cls) -> None:
+    x, y = _make_reg_data()
+    pipe = make_pipeline(scaler_cls(), SVR(kernel="rbf", C=10.0, gamma=0.2))
+    pipe.fit(x[:80], y[:80])
+    km = ke.from_sklearn(pipe)
+    x_te = x[80:90]
+    np.testing.assert_allclose(km.predict(x_te), pipe.predict(x_te), rtol=1e-11, atol=1e-11)
+
+    bg = x[:10]
+    for method in ("ig", "deeplift"):
+        phi = ke.explain(pipe, x_te, reference=bg, method=method)
+        expected = pipe.predict(x_te) - pipe.predict(bg).mean()
+        np.testing.assert_allclose(phi.sum(axis=1), expected, rtol=1e-10, atol=1e-10)
+
+
+def test_sklearn_svc_binary_margin_probability_and_multiclass() -> None:
+    rng = np.random.default_rng(7)
+    x = rng.normal(0.0, 1.0, size=(120, 5))
+    y_bin = (x[:, 0] + 0.8 * x[:, 1] - 0.5 * x[:, 2] > 0.0).astype(int)
+
+    svc = SVC(kernel="rbf", C=3.0, gamma=0.3, probability=True, random_state=42)
+    svc.fit(x[:90], y_bin[:90])
+    x_te = x[90:100]
+    ref = x[:90].mean(axis=0)
+
+    # Margin mode
+    km_m = ke.from_sklearn(svc, output="margin")
+    np.testing.assert_allclose(km_m.predict(x_te), svc.decision_function(x_te), rtol=1e-11, atol=1e-11)
+    phi_m = ke.explain(svc, x_te, reference=ref, method="ig", output="margin")
+    np.testing.assert_allclose(
+        phi_m.sum(axis=1),
+        svc.decision_function(x_te) - svc.decision_function(ref[None, :])[0],
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # Platt-scaled probability mode
+    km_p = ke.from_sklearn(svc, output="probability")
+    np.testing.assert_allclose(km_p.predict(x_te), svc.predict_proba(x_te)[:, 1], rtol=1e-2, atol=1e-4)
+    phi_p = ke.explain(svc, x_te, reference=ref, method="ig", output="probability")
+    np.testing.assert_allclose(
+        phi_p.sum(axis=1),
+        km_p.predict(x_te) - km_p.predict(ref[None, :])[0],
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # NuSVC binary
+    nusvc = NuSVC(kernel="poly", degree=2, coef0=1.0, gamma=0.2)
+    nusvc.fit(x[:90], y_bin[:90])
+    phi_nu = ke.explain(nusvc, x_te, reference=ref, method="ig")
+    np.testing.assert_allclose(
+        phi_nu.sum(axis=1),
+        nusvc.decision_function(x_te) - nusvc.decision_function(ref[None, :])[0],
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # Multi-class OvO SVC (3 classes -> 3 pairwise decision functions)
+    y_mc = np.digitize(x[:, 0] + x[:, 1], [-0.5, 0.5])
+    svc_mc = SVC(kernel="rbf", C=2.0, gamma=0.3, decision_function_shape="ovo")
+    svc_mc.fit(x[:90], y_mc[:90])
+    km_mc = ke.from_sklearn(svc_mc)
+    np.testing.assert_allclose(km_mc.predict(x_te), svc_mc.decision_function(x_te), rtol=1e-11, atol=1e-11)
+    phi_mc = ke.explain(svc_mc, x_te, reference=ref, method="ig")
+    assert phi_mc.shape == (10, 3, 5)
+    np.testing.assert_allclose(
+        phi_mc.sum(axis=2),
+        svc_mc.decision_function(x_te) - svc_mc.decision_function(ref[None, :]),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # OneVsRestClassifier(SVC)
+    ovr = OneVsRestClassifier(SVC(kernel="rbf", C=2.0, gamma=0.3))
+    ovr.fit(x[:90], y_mc[:90])
+    km_ovr = ke.from_sklearn(ovr)
+    np.testing.assert_allclose(km_ovr.predict(x_te), ovr.decision_function(x_te), rtol=1e-11, atol=1e-11)
+    phi_ovr = ke.explain(ovr, x_te, reference=ref, method="ig")
+    np.testing.assert_allclose(
+        phi_ovr.sum(axis=2),
+        ovr.decision_function(x_te) - ovr.decision_function(ref[None, :]),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+
+@pytest.mark.parametrize("kernel", ["linear", "rbf", "laplacian", "poly", "sigmoid"])
+def test_sklearn_kernel_ridge_single_and_multi_output(kernel: str) -> None:
+    x, y = _make_reg_data()
+    y_multi = np.column_stack([y, -0.5 * y + 1.0])
+    krr = KernelRidge(alpha=1.0, kernel=kernel, gamma=0.2, degree=2, coef0=0.5)
+    krr.fit(x[:80], y_multi[:80])
+    x_te = x[80:88]
+    ref = x[:80].mean(axis=0)
+
+    km = ke.from_sklearn(krr)
+    np.testing.assert_allclose(km.predict(x_te), krr.predict(x_te), rtol=1e-11, atol=1e-11)
+
+    for method in ("ig", "deeplift"):
+        phi = ke.explain(krr, x_te, reference=ref, method=method)
+        assert phi.shape == (8, 2, 6)
+        np.testing.assert_allclose(
+            phi.sum(axis=2), krr.predict(x_te) - krr.predict(ref[None, :]), rtol=1e-10, atol=1e-10
+        )
+
+
+@pytest.mark.parametrize(
+    "gp_kernel",
+    [
+        ConstantKernel(2.0) * RBF(length_scale=1.5) + WhiteKernel(noise_level=0.1),
+        ConstantKernel(1.5) * RBF(length_scale=np.array([0.8, 1.5, 2.0, 1.2, 0.9, 1.8])),
+        ConstantKernel(1.2) * Matern(length_scale=1.5, nu=1.5) + WhiteKernel(0.05),
+        ConstantKernel(1.2) * Matern(length_scale=np.array([1.0, 2.0, 1.5, 1.2, 0.8, 1.4]), nu=2.5),
+        ConstantKernel(1.0) * RationalQuadratic(length_scale=1.3, alpha=2.0),
+        DotProduct(sigma_0=1.2) + WhiteKernel(0.1),
+    ],
+)
+def test_sklearn_gaussian_process_regressor(gp_kernel) -> None:
+    x, y = _make_reg_data(n=70, d=6, seed=3)
+    gpr = GaussianProcessRegressor(kernel=gp_kernel, optimizer=None, normalize_y=True, alpha=1e-3)
+    gpr.fit(x[:55], y[:55])
+    x_te = x[55:62]
+    ref = x[:55].mean(axis=0)
+
+    km = ke.from_sklearn(gpr)
+    np.testing.assert_allclose(km.predict(x_te), gpr.predict(x_te), rtol=1e-10, atol=1e-10)
+
+    for method in ("ig", "deeplift"):
+        phi = ke.explain(gpr, x_te, reference=ref, method=method)
+        expected = gpr.predict(x_te) - gpr.predict(ref[None, :])[0]
+        np.testing.assert_allclose(phi.sum(axis=1), expected, rtol=1e-9, atol=1e-9)
+
+
+def test_transformed_target_regressor_log1p_completeness() -> None:
+    x, y = _make_reg_data()
+    y_pos = np.expm1(np.maximum(y + 1.5, 0.0))
+    ttr = TransformedTargetRegressor(
+        regressor=SVR(kernel="rbf", C=5.0, gamma=0.15),
+        func=np.log1p,
+        inverse_func=np.expm1,
+    )
+    ttr.fit(x[:80], y_pos[:80])
+    x_te = x[80:88]
+    ref = x[:10]  # 10 shared background samples
+
+    km = ke.from_sklearn(ttr)
+    np.testing.assert_allclose(km.predict(x_te), ttr.predict(x_te), rtol=1e-11, atol=1e-11)
+
+    phi = ke.explain(ttr, x_te, reference=ref, method="ig", space="output")
+    expected = ttr.predict(x_te) - ttr.predict(ref).mean()
+    np.testing.assert_allclose(phi.sum(axis=1), expected, rtol=1e-10, atol=1e-10)
