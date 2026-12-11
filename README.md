@@ -12,6 +12,7 @@ Instead of noisy Monte Carlo sampling (`KernelSHAP`) or 100-step numerical Riema
   - **Laplacian ($L_1$):** Exact piecewise-linear interval integration along the path.
   - **Rational Quadratic & Matérn ($\nu \in \{0.5, 1.5, 2.5\}$):** Exact 1D scalar radial reduction (single `(n_sv, D)` matmul).
 - **Exact Single-Step DeepLIFT (`method="deeplift"`):** Closed-form distance-space secant attribution for all 7 kernel families.
+- **Exact Polynomial-Time Interventional Shapley (`method="shapley"`):** Zero-variance exact Shapley values (`~1e-15` vs $2^D$ enumeration) for **RBF**, **Laplacian** (including ARD weights), **Linear**, and arbitrary-degree **Polynomial** kernels via the Beta-integral generating-polynomial identity (4-GEMM closed form for cubic; parallel Numba CPU & fused CuPy CUDA).
 - **Parallel Numba + BLAS CPU & fused CuPy CUDA GPU acceleration (`backend="auto" | "cpu" | "cupy"`):** Chunked BLAS/cuBLAS GEMMs plus fused Numba CPU and CuPy CUDA kernels for RBF/RQ/Matérn IG and zero-3D-tensor Laplacian DeepLIFT (and `O(D log D)` parallel Numba Laplacian IG).
 - **Drop-in `scikit-learn` & `HarpeSVR` adapters:** Automatically unwraps `Pipeline` scalers (`StandardScaler`, `MinMaxScaler`, `RobustScaler`), `TransformedTargetRegressor` (`log1p`/`expm1`, custom links), `CalibratedClassifierCV(..., method="sigmoid", ensemble=False)`, `SVC(probability=True)` Platt scaling, multi-class OvO / `OneVsRestClassifier`, multi-output `KernelRidge`, and `GaussianProcessRegressor` (`normalize_y=True`, `ConstantKernel`, `WhiteKernel`, ARD kernels).
 - **Sequence & Categorical Specialization (`explain_sequence`, `ism_sequence`, `dinuc_shuffle`):**
@@ -44,8 +45,9 @@ pipe.fit(X_train, y_train)
 phi_ig = ke.explain(pipe, X_test, reference=X_train.mean(axis=0), method="ig")
 assert np.allclose(phi_ig.sum(axis=1), pipe.predict(X_test) - pipe.predict(X_train.mean(axis=0)[None]))
 
-# Exact distance-space DeepLIFT (or average over multiple background samples)
+# Exact distance-space DeepLIFT or exact interventional Shapley (zero Monte Carlo noise!)
 phi_dl = ke.explain(pipe, X_test, reference=X_train[:50], method="deeplift")
+phi_shap = ke.explain(pipe, X_test, reference=X_train[:50], method="shapley")
 ```
 
 ### Biological Sequences (DNA / RNA / Protein)
@@ -74,6 +76,8 @@ Measured on an AMD Ryzen 7 9800X3D + NVIDIA RTX 5080 (`float64` across all metho
 | 13,157 | 144.7 ms | **7.0 ms** | 22,841.9 ms | 1,551.3 ms | 270.7 ms | 17,157 ms |
 
 At $n_{\text{sv}} = 13,157$, exact closed-form `kernelexplain` IG is **38.8× faster than 50-step Captum on GPU**, **158× faster than 50-step `unifiedig`+`skgrad` on CPU** (**3,277× on GPU**), and **2,461× faster than `SHAP KernelExplainer`** — while remaining exact to `~1e-14` even on sharp RBF ($\gamma=400$) and kinked Laplacian ($L_1$) kernels where 50-step quadrature incurs `1e-2` error.
+
+For apples-to-apples **exact interventional Shapley values** ([`benchmarks/shapley_vs_shap.py`](benchmarks/shapley_vs_shap.py), $D=30$, $n_q=50$, $n_{\text{sv}}=13,070$), `kernelexplain` (`method="shapley"`) runs in **`187.5 ms` CPU / `89.4 ms` CUDA** vs **`4,845 ms`** for 200-sample `shap.KernelExplainer` (**54× faster**, and **`2.4e-16`** max error vs $2^{10}$ brute-force Shapley compared to `1.2e-3`–`2.0e-2` Monte Carlo noise for SHAP).
 
 ![Scaling benchmark](benchmarks/results/scaling_benchmark.png)
 ![Stiff-gamma accuracy benchmark](benchmarks/results/stiff_gamma_accuracy.png)

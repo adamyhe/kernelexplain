@@ -483,3 +483,277 @@ def laplacian_deeplift_batch_cupy(
             ),
         )
     return attr, f_x, f_r
+
+
+_PRODUCT_SHAPLEY_KERNELS_SRC = r"""
+extern "C" __global__
+void product_shapley_logp_kernel(
+    const int is_l1,
+    const double gamma,
+    const double scale,
+    const double* __restrict__ z_x,
+    const double* __restrict__ z_r,
+    const double* __restrict__ sv,
+    const double* __restrict__ w_vec,
+    const int has_weights,
+    const double* __restrict__ gl_t,
+    double* __restrict__ log_p_out,
+    double* __restrict__ k_x_out,
+    double* __restrict__ k_r_out,
+    const int n_b,
+    const int n_sv,
+    const int n_feat,
+    const int n_gl
+) {
+    const long long idx = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
+    const long long total = (long long)n_b * (long long)n_sv * (long long)n_gl;
+    if (idx >= total) return;
+
+    const int q = (int)(idx % (long long)n_gl);
+    const long long bi = idx / (long long)n_gl;
+    const int i = (int)(bi % (long long)n_sv);
+    const int b = (int)(bi / (long long)n_sv);
+
+    const double* xb = z_x + (long long)b * n_feat;
+    const double* rb = z_r + (long long)b * n_feat;
+    const double* svi = sv + (long long)i * n_feat;
+
+    const double t = gl_t[q];
+    const double omt = 1.0 - t;
+    double log_p = 0.0;
+    double sum_u = 0.0;
+    double sum_v = 0.0;
+
+    for (int j = 0; j < n_feat; ++j) {
+        const double gw = has_weights ? (gamma * w_vec[j]) : gamma;
+        const double svj = svi[j];
+        const double dx = xb[j] - svj;
+        const double dr = rb[j] - svj;
+        const double uj = (is_l1 == 0) ? (gw * dx * dx) : (gw * fabs(dx));
+        const double vj = (is_l1 == 0) ? (gw * dr * dr) : (gw * fabs(dr));
+        sum_u += uj;
+        sum_v += vj;
+        const double mj = (uj < vj) ? uj : vj;
+        log_p -= mj;
+        if (uj != vj) {
+            const double aj = exp(-(uj - mj));
+            const double bj = exp(-(vj - mj));
+            log_p += log(omt * bj + t * aj);
+        }
+    }
+
+    log_p_out[idx] = log_p;
+    if (q == 0) {
+        k_x_out[bi] = scale * exp(-sum_u);
+        k_r_out[bi] = scale * exp(-sum_v);
+    }
+}
+
+extern "C" __global__
+void product_shapley_attr_kernel(
+    const int is_l1,
+    const double gamma,
+    const double scale,
+    const double* __restrict__ z_x,
+    const double* __restrict__ z_r,
+    const double* __restrict__ sv,
+    const double* __restrict__ dc,
+    const double* __restrict__ w_vec,
+    const int has_weights,
+    const double* __restrict__ gl_t,
+    const double* __restrict__ gl_wt,
+    const double* __restrict__ log_p,
+    double* __restrict__ attr,
+    const int n_b,
+    const int n_out,
+    const int n_sv,
+    const int n_feat,
+    const int n_gl
+) {
+    // One block of 128 threads per (b, c, j) entry; reduces over i in [0, n_sv)
+    const int out_idx = blockIdx.x;
+    const int j = out_idx % n_feat;
+    const int bc = out_idx / n_feat;
+    const int c = bc % n_out;
+    const int b = bc / n_out;
+
+    const double gw = has_weights ? (gamma * w_vec[j]) : gamma;
+    const double x_bj = z_x[(long long)b * n_feat + j];
+    const double r_bj = z_r[(long long)b * n_feat + j];
+    const double* dc_c = dc + (long long)c * n_sv;
+
+    double acc = 0.0;
+    for (int i = threadIdx.x; i < n_sv; i += blockDim.x) {
+        const double sv_ij = sv[(long long)i * n_feat + j];
+        const double dx = x_bj - sv_ij;
+        const double dr = r_bj - sv_ij;
+        const double uj = (is_l1 == 0) ? (gw * dx * dx) : (gw * fabs(dx));
+        const double vj = (is_l1 == 0) ? (gw * dr * dr) : (gw * fabs(dr));
+        if (uj == vj) continue;
+        const double mj = (uj < vj) ? uj : vj;
+        const double aj = exp(-(uj - mj));
+        const double bj = exp(-(vj - mj));
+        const double dab = aj - bj;
+        if (dab == 0.0) continue;
+
+        const double* lp_bi = log_p + ((long long)b * n_sv + (long long)i) * (long long)n_gl;
+        double phi_sum = 0.0;
+        for (int q = 0; q < n_gl; ++q) {
+            const double t = gl_t[q];
+            const double g = (1.0 - t) * bj + t * aj;
+            const double lp = lp_bi[q];
+            if (lp > -700.0) {
+                phi_sum += gl_wt[q] * (exp(lp) / g);
+            } else {
+                phi_sum += gl_wt[q] * exp(lp - log(g));
+            }
+        }
+        acc += dc_c[i] * dab * phi_sum;
+    }
+
+    __shared__ double sdata[128];
+    const int tid = threadIdx.x;
+    sdata[tid] = acc;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        attr[out_idx] = scale * sdata[0];
+    }
+}
+"""
+
+_PROD_SHAP_LOGP_KERNEL = cp.RawKernel(_PRODUCT_SHAPLEY_KERNELS_SRC, "product_shapley_logp_kernel")
+_PROD_SHAP_ATTR_KERNEL = cp.RawKernel(_PRODUCT_SHAPLEY_KERNELS_SRC, "product_shapley_attr_kernel")
+
+_SHAP_GL_CACHE: dict[tuple[int, int], tuple[cp.ndarray, cp.ndarray]] = {}
+
+
+def _get_shap_gl_device(gl_t_host, gl_wt_host) -> tuple[cp.ndarray, cp.ndarray]:
+    key = (int(cp.cuda.runtime.getDevice()), int(gl_t_host.shape[0]))
+    pair = _SHAP_GL_CACHE.get(key)
+    if pair is None:
+        pair = (
+            cp.ascontiguousarray(cp.asarray(gl_t_host, dtype=cp.float64)),
+            cp.ascontiguousarray(cp.asarray(gl_wt_host, dtype=cp.float64)),
+        )
+        _SHAP_GL_CACHE[key] = pair
+    return pair
+
+
+def product_shapley_batch_cupy(
+    is_l1: bool,
+    gamma: float,
+    scale: float,
+    sv: cp.ndarray,
+    dc: cp.ndarray,
+    intercept: cp.ndarray,
+    w_vec: cp.ndarray | None,
+    z_x: cp.ndarray,
+    z_r: cp.ndarray,
+    gl_t_host,
+    gl_wt_host,
+) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+    """Fused CUDA exact interventional Shapley for RBF & Laplacian product kernels."""
+    zx_c = cp.ascontiguousarray(z_x, dtype=cp.float64)
+    zr_c = cp.ascontiguousarray(z_r, dtype=cp.float64)
+    sv_c = cp.ascontiguousarray(sv, dtype=cp.float64)
+    dc_c = cp.ascontiguousarray(dc, dtype=cp.float64)
+    gl_t_dev, gl_wt_dev = _get_shap_gl_device(gl_t_host, gl_wt_host)
+
+    has_weights = 1 if w_vec is not None else 0
+    w_c = (
+        cp.ascontiguousarray(w_vec, dtype=cp.float64)
+        if w_vec is not None
+        else cp.empty(1, dtype=cp.float64)
+    )
+
+    n_b, n_feat = zx_c.shape
+    n_sv = sv_c.shape[0]
+    n_out = dc_c.shape[0]
+    n_gl = int(gl_t_dev.shape[0])
+    l1_flag = 1 if is_l1 else 0
+
+    attr = cp.empty((n_b, n_out, n_feat), dtype=cp.float64)
+    f_x = cp.empty((n_b, n_out), dtype=cp.float64)
+    f_r = cp.empty((n_b, n_out), dtype=cp.float64)
+
+    # Cap log_p scratch buffer to ~64 MB per sub-batch
+    max_b = max(1, int(64_000_000 // max(1, n_sv * n_gl * 8)))
+
+    for start in range(0, n_b, max_b):
+        end = min(start + max_b, n_b)
+        b_sz = end - start
+        zx_sub = cp.ascontiguousarray(zx_c[start:end])
+        zr_sub = cp.ascontiguousarray(zr_c[start:end])
+
+        log_p = cp.empty((b_sz, n_sv, n_gl), dtype=cp.float64)
+        k_x = cp.empty((b_sz, n_sv), dtype=cp.float64)
+        k_r = cp.empty((b_sz, n_sv), dtype=cp.float64)
+
+        total_logp = b_sz * n_sv * n_gl
+        if total_logp > 0:
+            threads = 256
+            blocks = (total_logp + threads - 1) // threads
+            _PROD_SHAP_LOGP_KERNEL(
+                (blocks,),
+                (threads,),
+                (
+                    int(l1_flag),
+                    float(gamma),
+                    float(scale),
+                    zx_sub,
+                    zr_sub,
+                    sv_c,
+                    w_c,
+                    int(has_weights),
+                    gl_t_dev,
+                    log_p,
+                    k_x,
+                    k_r,
+                    int(b_sz),
+                    int(n_sv),
+                    int(n_feat),
+                    int(n_gl),
+                ),
+            )
+
+        f_x[start:end] = k_x @ dc_c.T + intercept[None, :]
+        f_r[start:end] = k_r @ dc_c.T + intercept[None, :]
+
+        attr_sub = cp.empty((b_sz, n_out, n_feat), dtype=cp.float64)
+        n_out_entries = b_sz * n_out * n_feat
+        if n_out_entries > 0:
+            _PROD_SHAP_ATTR_KERNEL(
+                (n_out_entries,),
+                (128,),
+                (
+                    int(l1_flag),
+                    float(gamma),
+                    float(scale),
+                    zx_sub,
+                    zr_sub,
+                    sv_c,
+                    dc_c,
+                    w_c,
+                    int(has_weights),
+                    gl_t_dev,
+                    gl_wt_dev,
+                    log_p,
+                    attr_sub,
+                    int(b_sz),
+                    int(n_out),
+                    int(n_sv),
+                    int(n_feat),
+                    int(n_gl),
+                ),
+            )
+        attr[start:end] = attr_sub
+
+    return attr, f_x, f_r

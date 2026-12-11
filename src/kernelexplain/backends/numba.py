@@ -1011,3 +1011,385 @@ def dinuc_shuffle_numba(
                 cur = nxt
 
     return out
+
+
+@njit(inline="always")
+def _product_shapley_one_sv(
+    is_l1: int,
+    gamma: float,
+    scale: float,
+    xb: np.ndarray,
+    rb: np.ndarray,
+    sv_i: np.ndarray,
+    w_vec: np.ndarray,
+    dc_col: np.ndarray,
+    gl_t: np.ndarray,
+    gl_wt: np.ndarray,
+    a_t: np.ndarray,
+    b_t: np.ndarray,
+    diff_ab: np.ndarray,
+    active_idx: np.ndarray,
+    g_arr: np.ndarray,
+    sv_phi: np.ndarray,
+    attr_b: np.ndarray,
+) -> tuple[float, float]:
+    """Exact interventional Shapley contribution of one SV for RBF / Laplacian product kernels."""
+    n_feat = xb.shape[0]
+    n_out = dc_col.shape[0]
+    n_gl = gl_t.shape[0]
+
+    sum_u = 0.0
+    sum_v = 0.0
+    sum_m = 0.0
+    n_act = 0
+
+    for j in range(n_feat):
+        gw = gamma * w_vec[j]
+        sv_j = sv_i[j]
+        dx = xb[j] - sv_j
+        dr = rb[j] - sv_j
+        if is_l1 == 0:
+            uj = gw * dx * dx
+            vj = gw * dr * dr
+        else:
+            uj = gw * abs(dx)
+            vj = gw * abs(dr)
+        sum_u += uj
+        sum_v += vj
+        mj = min(uj, vj)
+        sum_m += mj
+        if uj != vj:
+            aj = math.exp(-(uj - mj))
+            bj = math.exp(-(vj - mj))
+            dab = aj - bj
+            if dab != 0.0:
+                a_t[n_act] = aj
+                b_t[n_act] = bj
+                diff_ab[n_act] = dab
+                active_idx[n_act] = j
+                sv_phi[n_act] = 0.0
+                n_act += 1
+
+    k_x = scale * math.exp(-sum_u)
+    k_r = scale * math.exp(-sum_v)
+    if n_act == 0:
+        return k_x, k_r
+
+    for q in range(n_gl):
+        t = gl_t[q]
+        wt = gl_wt[q]
+        omt = 1.0 - t
+        log_p = -sum_m
+        for k in range(n_act):
+            gk = omt * b_t[k] + t * a_t[k]
+            g_arr[k] = gk
+            log_p += math.log(gk)
+        if log_p > -700.0:
+            w_p = wt * scale * math.exp(log_p)
+            for k in range(n_act):
+                sv_phi[k] += (w_p * diff_ab[k]) / g_arr[k]
+        else:
+            wt_s = wt * scale
+            for k in range(n_act):
+                sv_phi[k] += wt_s * math.exp(log_p - math.log(g_arr[k])) * diff_ab[k]
+
+    for k in range(n_act):
+        j = active_idx[k]
+        val = sv_phi[k]
+        for c in range(n_out):
+            attr_b[c, j] += dc_col[c] * val
+
+    return k_x, k_r
+
+
+@njit(parallel=True, cache=True)
+def _product_shapley_batch_parallel(
+    is_l1: int,
+    gamma: float,
+    scale: float,
+    sv: np.ndarray,
+    dc: np.ndarray,
+    intercept: np.ndarray,
+    w_vec: np.ndarray,
+    z_x: np.ndarray,
+    z_r: np.ndarray,
+    gl_t: np.ndarray,
+    gl_wt: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parallel-over-batch exact interventional Shapley for RBF & Laplacian kernels."""
+    n_b, n_feat = z_x.shape
+    n_sv = sv.shape[0]
+    n_out = dc.shape[0]
+
+    attr = np.zeros((n_b, n_out, n_feat), dtype=np.float64)
+    f_x = np.empty((n_b, n_out), dtype=np.float64)
+    f_r = np.empty((n_b, n_out), dtype=np.float64)
+
+    for b in prange(n_b):
+        for c in range(n_out):
+            f_x[b, c] = intercept[c]
+            f_r[b, c] = intercept[c]
+        xb = z_x[b]
+        rb = z_r[b]
+
+        a_t = np.empty(n_feat, dtype=np.float64)
+        b_t = np.empty(n_feat, dtype=np.float64)
+        diff_ab = np.empty(n_feat, dtype=np.float64)
+        active_idx = np.empty(n_feat, dtype=np.int64)
+        g_arr = np.empty(n_feat, dtype=np.float64)
+        sv_phi = np.empty(n_feat, dtype=np.float64)
+        dc_col = np.empty(n_out, dtype=np.float64)
+
+        for i in range(n_sv):
+            for c in range(n_out):
+                dc_col[c] = dc[c, i]
+            k_x, k_r = _product_shapley_one_sv(
+                is_l1,
+                gamma,
+                scale,
+                xb,
+                rb,
+                sv[i],
+                w_vec,
+                dc_col,
+                gl_t,
+                gl_wt,
+                a_t,
+                b_t,
+                diff_ab,
+                active_idx,
+                g_arr,
+                sv_phi,
+                attr[b],
+            )
+            for c in range(n_out):
+                f_x[b, c] += dc_col[c] * k_x
+                f_r[b, c] += dc_col[c] * k_r
+    return attr, f_x, f_r
+
+
+@njit(parallel=True, cache=True)
+def _product_shapley_sv_chunk_parallel(
+    is_l1: int,
+    gamma: float,
+    scale: float,
+    sv: np.ndarray,
+    dc: np.ndarray,
+    intercept: np.ndarray,
+    w_vec: np.ndarray,
+    z_x: np.ndarray,
+    z_r: np.ndarray,
+    gl_t: np.ndarray,
+    gl_wt: np.ndarray,
+    n_chunks: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parallel-over-SV-chunks exact interventional Shapley for small batches ``(B < 16)``."""
+    n_b, n_feat = z_x.shape
+    n_sv = sv.shape[0]
+    n_out = dc.shape[0]
+
+    part_attr = np.zeros((n_chunks, n_b, n_out, n_feat), dtype=np.float64)
+    part_fx = np.zeros((n_chunks, n_b, n_out), dtype=np.float64)
+    part_fr = np.zeros((n_chunks, n_b, n_out), dtype=np.float64)
+    chunk_sz = (n_sv + n_chunks - 1) // n_chunks
+
+    for ch in prange(n_chunks):
+        i_start = ch * chunk_sz
+        i_end = min(i_start + chunk_sz, n_sv)
+        if i_start >= i_end:
+            continue
+
+        a_t = np.empty(n_feat, dtype=np.float64)
+        b_t = np.empty(n_feat, dtype=np.float64)
+        diff_ab = np.empty(n_feat, dtype=np.float64)
+        active_idx = np.empty(n_feat, dtype=np.int64)
+        g_arr = np.empty(n_feat, dtype=np.float64)
+        sv_phi = np.empty(n_feat, dtype=np.float64)
+        dc_col = np.empty(n_out, dtype=np.float64)
+
+        for b in range(n_b):
+            xb = z_x[b]
+            rb = z_r[b]
+            for i in range(i_start, i_end):
+                for c in range(n_out):
+                    dc_col[c] = dc[c, i]
+                k_x, k_r = _product_shapley_one_sv(
+                    is_l1,
+                    gamma,
+                    scale,
+                    xb,
+                    rb,
+                    sv[i],
+                    w_vec,
+                    dc_col,
+                    gl_t,
+                    gl_wt,
+                    a_t,
+                    b_t,
+                    diff_ab,
+                    active_idx,
+                    g_arr,
+                    sv_phi,
+                    part_attr[ch, b],
+                )
+                for c in range(n_out):
+                    part_fx[ch, b, c] += dc_col[c] * k_x
+                    part_fr[ch, b, c] += dc_col[c] * k_r
+
+    attr = np.zeros((n_b, n_out, n_feat), dtype=np.float64)
+    f_x = np.empty((n_b, n_out), dtype=np.float64)
+    f_r = np.empty((n_b, n_out), dtype=np.float64)
+    for b in range(n_b):
+        for c in range(n_out):
+            sx = intercept[c]
+            sr = intercept[c]
+            for ch in range(n_chunks):
+                sx += part_fx[ch, b, c]
+                sr += part_fr[ch, b, c]
+                for j in range(n_feat):
+                    attr[b, c, j] += part_attr[ch, b, c, j]
+            f_x[b, c] = sx
+            f_r[b, c] = sr
+    return attr, f_x, f_r
+
+
+def product_shapley_batch_numba(
+    is_l1: bool,
+    gamma: float,
+    scale: float,
+    sv: np.ndarray,
+    dc: np.ndarray,
+    intercept: np.ndarray,
+    w_vec: np.ndarray,
+    z_x: np.ndarray,
+    z_r: np.ndarray,
+    gl_t: np.ndarray,
+    gl_wt: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact interventional Shapley values for RBF / Laplacian kernels via Numba."""
+    l1_flag = 1 if is_l1 else 0
+    if z_x.shape[0] >= 16 or sv.shape[0] < 128:
+        return _product_shapley_batch_parallel(
+            l1_flag, gamma, scale, sv, dc, intercept, w_vec, z_x, z_r, gl_t, gl_wt
+        )
+    n_chunks = min(16, max(1, sv.shape[0] // 64))
+    return _product_shapley_sv_chunk_parallel(
+        l1_flag, gamma, scale, sv, dc, intercept, w_vec, z_x, z_r, gl_t, gl_wt, n_chunks
+    )
+
+
+@njit(parallel=True, cache=True)
+def _poly_shapley_batch_parallel(
+    gamma: float,
+    coef0: float,
+    degree: int,
+    scale: float,
+    sv: np.ndarray,
+    dc: np.ndarray,
+    intercept: np.ndarray,
+    z_x: np.ndarray,
+    z_r: np.ndarray,
+    gl_t: np.ndarray,
+    gl_wt: np.ndarray,
+    c_bern: np.ndarray,
+    binom: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact interventional Shapley for arbitrary-degree polynomial kernels (degree >= 2)."""
+    n_b, n_feat = z_x.shape
+    n_sv = sv.shape[0]
+    n_out = dc.shape[0]
+    n_gl = gl_t.shape[0]
+
+    attr = np.zeros((n_b, n_out, n_feat), dtype=np.float64)
+    f_x = np.empty((n_b, n_out), dtype=np.float64)
+    f_r = np.empty((n_b, n_out), dtype=np.float64)
+
+    for b in prange(n_b):
+        for c in range(n_out):
+            f_x[b, c] = intercept[c]
+            f_r[b, c] = intercept[c]
+        xb = z_x[b]
+        rb = z_r[b]
+
+        delta = np.empty(n_feat, dtype=np.float64)
+        s_pow = np.empty(degree, dtype=np.float64)
+        kap = np.empty(degree, dtype=np.float64)
+        mom = np.empty(degree, dtype=np.float64)
+        dc_col = np.empty(n_out, dtype=np.float64)
+
+        for i in range(n_sv):
+            for c in range(n_out):
+                dc_col[c] = dc[c, i]
+            dot_x = 0.0
+            dot_r = 0.0
+            for m in range(1, degree):
+                s_pow[m] = 0.0
+            for j in range(n_feat):
+                sv_j = sv[i, j]
+                dot_x += xb[j] * sv_j
+                dot_r += rb[j] * sv_j
+                dj = gamma * (xb[j] - rb[j]) * sv_j
+                delta[j] = dj
+                p_val = dj
+                for m in range(1, degree):
+                    s_pow[m] += p_val
+                    p_val *= dj
+
+            zx_i = gamma * dot_x + coef0
+            zr_i = gamma * dot_r + coef0
+            k_x = scale * (zx_i**degree)
+            k_r = scale * (zr_i**degree)
+            for c in range(n_out):
+                f_x[b, c] += dc_col[c] * k_x
+                f_r[b, c] += dc_col[c] * k_r
+
+            for j in range(n_feat):
+                dj = delta[j]
+                if dj == 0.0:
+                    continue
+                phi_j = 0.0
+                for q in range(n_gl):
+                    t = gl_t[q]
+                    wt = gl_wt[q]
+                    kap[1] = zr_i + t * (s_pow[1] - dj)
+                    dj_pow = dj
+                    for m in range(2, degree):
+                        dj_pow *= dj
+                        kap[m] = c_bern[q, m - 1] * (s_pow[m] - dj_pow)
+                    mom[0] = 1.0
+                    for k in range(1, degree):
+                        acc = 0.0
+                        for m in range(1, k + 1):
+                            acc += binom[k - 1, m - 1] * kap[m] * mom[k - m]
+                        mom[k] = acc
+                    val = 0.0
+                    dj_p = 1.0
+                    for m in range(1, degree + 1):
+                        dj_p *= dj
+                        val += binom[degree, m] * dj_p * mom[degree - m]
+                    phi_j += wt * val
+                contrib = scale * phi_j
+                for c in range(n_out):
+                    attr[b, c, j] += dc_col[c] * contrib
+    return attr, f_x, f_r
+
+
+def poly_shapley_batch_numba(
+    gamma: float,
+    coef0: float,
+    degree: int,
+    scale: float,
+    sv: np.ndarray,
+    dc: np.ndarray,
+    intercept: np.ndarray,
+    z_x: np.ndarray,
+    z_r: np.ndarray,
+    gl_t: np.ndarray,
+    gl_wt: np.ndarray,
+    c_bern: np.ndarray,
+    binom: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact interventional Shapley values for arbitrary-degree polynomial kernels."""
+    return _poly_shapley_batch_parallel(
+        gamma, coef0, degree, scale, sv, dc, intercept, z_x, z_r, gl_t, gl_wt, c_bern, binom
+    )

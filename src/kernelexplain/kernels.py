@@ -6,6 +6,7 @@ kernels and optional fused CuPy CUDA GPU kernels.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 import numpy as np
@@ -15,18 +16,69 @@ from kernelexplain.backends import BackendName, ResolvedBackend, get_xp, resolve
 from kernelexplain.backends.numba import (
     laplacian_deeplift_batch_numba,
     laplacian_ig_batch_numba,
+    poly_shapley_batch_numba,
+    product_shapley_batch_numba,
     radial_gl_weights_numba,
     rbf_ig_weights_numba,
 )
 from kernelexplain.ir import KernelModel, KernelSpec
 
-ExplainMethod = Literal["ig", "deeplift"]
+ExplainMethod = Literal["ig", "deeplift", "shapley"]
 AttrSpace = Literal["output", "linear"]
 
 # Precomputed 32-point Gauss-Legendre nodes/weights on [0, 1] for smooth radial kernels (RQ, Matérn)
 _GL_X, _GL_W = np.polynomial.legendre.leggauss(32)
 _GL_T = np.ascontiguousarray(0.5 * (_GL_X + 1.0), dtype=np.float64)
 _GL_WT = np.ascontiguousarray(0.5 * _GL_W, dtype=np.float64)
+
+_SHAPLEY_GL_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+_POLY_SHAPLEY_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _get_shapley_gl(n_feat: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached Gauss-Legendre nodes/weights on ``[0, 1]`` for product-kernel Shapley."""
+    n_gl = max(1, min((n_feat + 1) // 2, 64))
+    cached = _SHAPLEY_GL_CACHE.get(n_gl)
+    if cached is None:
+        nodes, weights = np.polynomial.legendre.leggauss(n_gl)
+        cached = (
+            np.ascontiguousarray(0.5 * (nodes + 1.0), dtype=np.float64),
+            np.ascontiguousarray(0.5 * weights, dtype=np.float64),
+        )
+        _SHAPLEY_GL_CACHE[n_gl] = cached
+    return cached
+
+
+def _get_poly_shapley_tables(
+    degree: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached ``(gl_t, gl_wt, c_bern, binom)`` for exact degree-p polynomial Shapley."""
+    cached = _POLY_SHAPLEY_CACHE.get(degree)
+    if cached is not None:
+        return cached
+    n_gl = max(1, (degree + 1) // 2)
+    nodes, weights = np.polynomial.legendre.leggauss(n_gl)
+    gl_t = np.ascontiguousarray(0.5 * (nodes + 1.0), dtype=np.float64)
+    gl_wt = np.ascontiguousarray(0.5 * weights, dtype=np.float64)
+
+    # Bernoulli(t) cumulant polynomials c_r(t) via c_{r+1}(t) = t(1-t) * c_r'(t)
+    c_bern = np.zeros((n_gl, degree), dtype=np.float64)
+    poly = np.array([0.0, 1.0], dtype=np.float64)
+    for r in range(1, degree):
+        if r > 1:
+            dp = np.arange(1, poly.shape[0], dtype=np.float64) * poly[1:]
+            poly = np.convolve(dp, np.array([0.0, 1.0, -1.0], dtype=np.float64))
+        for q_idx in range(n_gl):
+            c_bern[q_idx, r - 1] = float(np.polyval(poly[::-1], float(gl_t[q_idx])))
+
+    binom = np.zeros((degree + 1, degree + 1), dtype=np.float64)
+    for p in range(degree + 1):
+        for k in range(p + 1):
+            binom[p, k] = float(math.comb(p, k))
+
+    cached = (gl_t, gl_wt, np.ascontiguousarray(c_bern), np.ascontiguousarray(binom))
+    _POLY_SHAPLEY_CACHE[degree] = cached
+    return cached
 
 
 def _kernel_g_and_deriv_xp(spec: KernelSpec, u: Any, xp: Any) -> tuple[Any, Any]:
@@ -119,8 +171,51 @@ def _explain_batch_linear_xp(
     n_out = dc.shape[0]
     delta = z_x - z_r  # (B, D)
 
-    # 1. Dot-product kernels: exact IG == exact DeepLIFT (2 + C batched GEMMs)
+    # 1. Dot-product kernels
     if spec.kind in ("linear", "poly", "sigmoid"):
+        if method == "shapley" and spec.kind == "poly" and spec.degree >= 3:
+            if spec.degree == 3:
+                # Exact 4-GEMM closed-form cubic polynomial interventional Shapley
+                u_x = z_x @ sv.T
+                u_r = z_r @ sv.T
+                zx_lin = spec.gamma * u_x + spec.coef0
+                zr_lin = spec.gamma * u_r + spec.coef0
+                k_x = spec.scale * (zx_lin * zx_lin * zx_lin)
+                k_r = spec.scale * (zr_lin * zr_lin * zr_lin)
+                f_x = k_x @ dc.T + intercept[None, :]
+                f_r = k_r @ dc.T + intercept[None, :]
+                g_delta = spec.gamma * delta
+                g_delta2 = g_delta * g_delta
+                s1 = g_delta @ sv.T
+                sv2 = sv * sv
+                s2 = g_delta2 @ sv2.T
+                w_lin = spec.scale * (3.0 * zr_lin * zr_lin + 3.0 * zr_lin * s1 + s1 * s1 + 0.5 * s2)
+                w_quad = (-0.5 * spec.scale) * s1
+                attr = xp.empty((n_b, n_out, n_feat), dtype=xp.float64)
+                for c in range(n_out):
+                    dc_c = dc[c][None, :]
+                    attr[:, c, :] = ((w_lin * dc_c) @ sv) * g_delta + ((w_quad * dc_c) @ sv2) * g_delta2
+                return attr, f_x, f_r
+
+            gl_t, gl_wt, c_bern, binom = _get_poly_shapley_tables(spec.degree)
+            a_cpu, fx_cpu, fr_cpu = poly_shapley_batch_numba(
+                spec.gamma,
+                spec.coef0,
+                spec.degree,
+                spec.scale,
+                km.support_vectors,
+                km.dual_coef,
+                km.intercept,
+                np.ascontiguousarray(to_host(z_x), dtype=np.float64),
+                np.ascontiguousarray(to_host(z_r), dtype=np.float64),
+                gl_t,
+                gl_wt,
+                c_bern,
+                binom,
+            )
+            return a_cpu, fx_cpu, fr_cpu
+
+        # Exact IG == exact DeepLIFT (and exact Shapley for linear & poly degree <= 2)
         u_x = z_x @ sv.T  # (B, n_sv)
         u_r = z_r @ sv.T  # (B, n_sv)
         k_x, _ = _kernel_g_and_deriv_xp(spec, u_x, xp)
@@ -134,7 +229,36 @@ def _explain_batch_linear_xp(
             attr[:, c, :] = ((mult * dc[c][None, :]) @ sv) * delta
         return attr, f_x, f_r
 
-    # 2. Laplacian (L1) kernel
+    # 2. Exact interventional Shapley for product kernels (RBF & Laplacian, isotropic & ARD)
+    if method == "shapley" and spec.kind in ("rbf", "laplacian"):
+        gl_t, gl_wt = _get_shapley_gl(n_feat)
+        is_l1 = spec.kind == "laplacian"
+        if resolved == "cupy":
+            from kernelexplain.backends.cupy import product_shapley_batch_cupy
+
+            return product_shapley_batch_cupy(
+                is_l1, spec.gamma, spec.scale, sv, dc, intercept, w_vec, z_x, z_r, gl_t, gl_wt
+            )
+        w_host = (
+            np.ones(n_feat, dtype=np.float64)
+            if spec.feature_weights is None
+            else spec.feature_weights
+        )
+        return product_shapley_batch_numba(
+            is_l1,
+            spec.gamma,
+            spec.scale,
+            km.support_vectors,
+            km.dual_coef,
+            km.intercept,
+            w_host,
+            np.ascontiguousarray(z_x, dtype=np.float64),
+            np.ascontiguousarray(z_r, dtype=np.float64),
+            gl_t,
+            gl_wt,
+        )
+
+    # 3. Laplacian (L1) kernel (IG & DeepLIFT)
     if spec.kind == "laplacian":
         if method == "ig":
             w_host = (
@@ -329,9 +453,11 @@ def explain(
         Input samples in raw feature space.
     reference : "zero" | "mean" | ndarray
         Baseline(s) in raw feature space (``(D,)``, ``(K, D)`` shared, or ``(N, K, D)`` per-query).
-    method : {"ig", "deeplift"}
+    method : {"ig", "deeplift", "shapley"}
         - ``"ig"`` (default): exact analytical input-space Integrated Gradients.
         - ``"deeplift"``: exact single-step distance-space DeepLIFT secant multiplier.
+        - ``"shapley"``: exact polynomial-time interventional Shapley values (supported for
+          ``linear``, ``poly``, ``rbf``, and ``laplacian`` kernels, including ARD weights).
     space : {"output", "linear"}
         ``"output"`` propagates attributions through ``output_link`` (e.g. Platt sigmoid,
         ``expm1``) so completeness holds in output space; ``"linear"`` returns raw margin
@@ -344,14 +470,20 @@ def explain(
     batch_size : int
         Number of ``(query, ref)`` pairs processed per batched GEMM chunk.
     """
-    if method not in ("ig", "deeplift"):
-        raise ValueError(f"method must be 'ig' or 'deeplift', got {method!r}.")
+    if method not in ("ig", "deeplift", "shapley"):
+        raise ValueError(f"method must be 'ig', 'deeplift', or 'shapley', got {method!r}.")
     if space not in ("output", "linear"):
         raise ValueError(f"space must be 'output' or 'linear', got {space!r}.")
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}.")
 
     km = to_kernel_model(model, output=output)
+    if method == "shapley" and km.kernel.kind not in ("linear", "poly", "rbf", "laplacian"):
+        raise ValueError(
+            "Exact polynomial-time interventional Shapley (method='shapley') is supported for "
+            f"factorizing/polynomial kernels ('linear', 'poly', 'rbf', 'laplacian'); got "
+            f"kernel={km.kernel.kind!r}. Use method='ig' or method='deeplift' for this kernel."
+        )
     x_raw = np.asarray(X, dtype=np.float64)
     was_1d = x_raw.ndim == 1
     if was_1d:
