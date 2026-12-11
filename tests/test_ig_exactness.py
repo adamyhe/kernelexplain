@@ -115,27 +115,20 @@ def test_all_kernels_ig_and_deeplift_completeness_and_quadrature(kernel: KernelS
         expected = _numerical_ig(km, x, r, n_steps=400, eps=1e-7)[0]
         np.testing.assert_allclose(phi_ig, expected, rtol=1e-3, atol=1e-3)
 
-    # Verify exact Numba CPU parity (both small B < 16 and large B >= 16)
-    if ke.numba_available():
-        x_batch = rng.normal(0.2, 0.9, size=(20, n_feat))
-        r_batch = rng.normal(0.0, 0.5, size=(2, n_feat))
-        for m in ("ig", "deeplift"):
-            p_np_1 = ke.explain(km, x, reference=r, method=m, backend="numpy")
-            p_nb_1 = ke.explain(km, x, reference=r, method=m, backend="numba")
-            np.testing.assert_allclose(p_nb_1, p_np_1, rtol=1e-11, atol=1e-11)
-
-            p_np_b = ke.explain(km, x_batch, reference=r_batch, method=m, backend="numpy", batch_size=24)
-            p_nb_b = ke.explain(km, x_batch, reference=r_batch, method=m, backend="numba", batch_size=24)
-            np.testing.assert_allclose(p_nb_b, p_np_b, rtol=1e-11, atol=1e-11)
-
-    # Verify exact CuPy GPU parity when CuPy is available
-    if ke.cupy_available():
-        x_batch = rng.normal(0.2, 0.9, size=(12, n_feat))
-        r_batch = rng.normal(0.0, 0.5, size=(3, n_feat))
-        for m in ("ig", "deeplift"):
-            p_np = ke.explain(km, x_batch, reference=r_batch, method=m, backend="numpy", batch_size=5)
-            p_cp = ke.explain(km, x_batch, reference=r_batch, method=m, backend="cupy", batch_size=5)
-            np.testing.assert_allclose(p_cp, p_np, rtol=1e-11, atol=1e-11)
+    # Verify small-batch (SV-parallel) vs large-batch (batch-parallel) CPU parity & CuPy GPU parity
+    x_batch = rng.normal(0.2, 0.9, size=(20, n_feat))
+    r_batch = rng.normal(0.0, 0.5, size=(2, n_feat))
+    for m in ("ig", "deeplift"):
+        p_cpu_sm = ke.explain(km, x_batch, reference=r_batch, method=m, backend="cpu", batch_size=5)
+        p_cpu_big = ke.explain(
+            km, x_batch, reference=r_batch, method=m, backend="cpu", batch_size=24
+        )
+        np.testing.assert_allclose(p_cpu_sm, p_cpu_big, rtol=1e-11, atol=1e-11)
+        if ke.cupy_available():
+            p_cp = ke.explain(
+                km, x_batch, reference=r_batch, method=m, backend="cupy", batch_size=5
+            )
+            np.testing.assert_allclose(p_cp, p_cpu_big, rtol=1e-11, atol=1e-11)
 
 
 def test_rbf_ig_and_deeplift_mixed_regime_backend_parity() -> None:
@@ -153,22 +146,53 @@ def test_rbf_ig_and_deeplift_mixed_regime_backend_parity() -> None:
     # Mix exact-zero, tiny perturbation (ga < 1e-7), and large perturbation (ga >> 1) in one batch
     x[1:5] += 1e-5 * rng.normal(size=(4, n_feat))
     x[5:] += 2.0 * rng.normal(size=(15, n_feat))
+    diff_f = km.predict(x) - km.predict(r)
     for m in ("ig", "deeplift"):
-        p_np = ke.explain(km, x, reference=r[:, None, :], method=m, backend="numpy", batch_size=20)
-        if ke.numba_available():
-            # Test both B=20 (batch-parallel) and B=4 (SV-parallel)
-            p_nb_big = ke.explain(km, x, reference=r[:, None, :], method=m, backend="numba", batch_size=20)
-            p_nb_sm = ke.explain(km, x, reference=r[:, None, :], method=m, backend="numba", batch_size=4)
-            np.testing.assert_allclose(p_nb_big, p_np, rtol=1e-11, atol=1e-11)
-            np.testing.assert_allclose(p_nb_sm, p_np, rtol=1e-11, atol=1e-11)
+        # Test both B=20 (batch-parallel) and B=4 (SV-parallel) on CPU
+        p_cpu_big = ke.explain(km, x, reference=r[:, None, :], method=m, backend="cpu", batch_size=20)
+        p_cpu_sm = ke.explain(km, x, reference=r[:, None, :], method=m, backend="cpu", batch_size=4)
+        np.testing.assert_allclose(p_cpu_sm, p_cpu_big, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(p_cpu_big.sum(axis=2), diff_f, rtol=1e-11, atol=1e-11)
         if ke.cupy_available():
             p_cp = ke.explain(km, x, reference=r[:, None, :], method=m, backend="cupy", batch_size=4)
-            np.testing.assert_allclose(p_cp, p_np, rtol=1e-11, atol=1e-11)
+            np.testing.assert_allclose(p_cp, p_cpu_big, rtol=1e-11, atol=1e-11)
 
 
-def test_laplacian_ig_and_deeplift_ties_endpoints_and_ard_numba_parity() -> None:
-    if not ke.numba_available():
-        pytest.skip("Numba unavailable")
+def _naive_laplacian_ig(km: KernelModel, x: np.ndarray, r: np.ndarray) -> np.ndarray:
+    """Reference O(D^2) piecewise-linear Laplacian IG for verifying the O(D log D) knot sweep."""
+    spec = km.kernel
+    sv = km.support_vectors
+    dc = km.dual_coef
+    n_b, n_feat = x.shape
+    w_vec = np.ones(n_feat) if spec.feature_weights is None else spec.feature_weights
+    out = np.zeros((n_b, km.n_outputs, n_feat), dtype=np.float64)
+    for b in range(n_b):
+        delta = x[b] - r[b]
+        nz = np.abs(delta) > 1e-15
+        if not np.any(nz):
+            continue
+        for i in range(sv.shape[0]):
+            ts = (sv[i, nz] - r[b, nz]) / delta[nz]
+            valid = ts[(ts > 0.0) & (ts < 1.0)]
+            knots = np.concatenate([[0.0], np.sort(valid), [1.0]])
+            sv_c = np.zeros(n_feat, dtype=np.float64)
+            for k in range(knots.shape[0] - 1):
+                t0, t1 = float(knots[k]), float(knots[k + 1])
+                dt = t1 - t0
+                if dt <= 1e-15:
+                    continue
+                sgn = np.sign((r[b] + 0.5 * (t0 + t1) * delta) - sv[i])
+                svec = w_vec * sgn * delta
+                slope = float(np.sum(svec))
+                d0 = float(np.sum(w_vec * np.abs((r[b] + t0 * delta) - sv[i])))
+                u = spec.gamma * slope * dt
+                p1 = 1.0 - 0.5 * u + u * u / 6.0 if abs(u) < 1e-3 else -np.expm1(-u) / u
+                sv_c += (-spec.scale * spec.gamma * dt * np.exp(-spec.gamma * d0) * p1) * svec
+            out[b] += dc[:, i : i + 1] * sv_c[None, :]
+    return out
+
+
+def test_laplacian_ig_and_deeplift_ties_endpoints_and_ard() -> None:
     rng = np.random.default_rng(123)
     n_sv, n_feat = 140, 7
     sv = rng.normal(0.0, 1.0, size=(n_sv, n_feat))
@@ -191,13 +215,14 @@ def test_laplacian_ig_and_deeplift_ties_endpoints_and_ard_numba_parity() -> None
         squeeze_output=False,
     )
     diff_f = km.predict(x) - km.predict(r)
+    ref_ig = _naive_laplacian_ig(km, x, r)
     for m in ("ig", "deeplift"):
-        p_np = ke.explain(km, x, reference=r[:, None, :], method=m, backend="numpy", batch_size=18)
-        p_nb_big = ke.explain(km, x, reference=r[:, None, :], method=m, backend="numba", batch_size=18)
-        p_nb_sm = ke.explain(km, x, reference=r[:, None, :], method=m, backend="numba", batch_size=4)
-        np.testing.assert_allclose(p_nb_big, p_np, rtol=1e-11, atol=1e-11)
-        np.testing.assert_allclose(p_nb_sm, p_np, rtol=1e-11, atol=1e-11)
-        np.testing.assert_allclose(p_nb_big.sum(axis=2), diff_f, rtol=1e-11, atol=1e-11)
+        p_cpu_big = ke.explain(km, x, reference=r[:, None, :], method=m, backend="cpu", batch_size=18)
+        p_cpu_sm = ke.explain(km, x, reference=r[:, None, :], method=m, backend="cpu", batch_size=4)
+        np.testing.assert_allclose(p_cpu_sm, p_cpu_big, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(p_cpu_big.sum(axis=2), diff_f, rtol=1e-11, atol=1e-11)
+        if m == "ig":
+            np.testing.assert_allclose(p_cpu_big, ref_ig, rtol=1e-11, atol=1e-11)
         if ke.cupy_available():
             p_cp = ke.explain(km, x, reference=r[:, None, :], method=m, backend="cupy", batch_size=18)
-            np.testing.assert_allclose(p_cp, p_np, rtol=1e-11, atol=1e-11)
+            np.testing.assert_allclose(p_cp, p_cpu_big, rtol=1e-11, atol=1e-11)

@@ -12,13 +12,7 @@ from typing import Any, Literal
 import numpy as np
 
 from kernelexplain.adapters import to_kernel_model
-from kernelexplain.backend import (
-    BackendName,
-    get_xp_and_erfcx,
-    numba_available,
-    resolve_backend,
-    to_host,
-)
+from kernelexplain.backend import BackendName, get_xp, resolve_backend, to_host
 from kernelexplain.ir import KernelModel
 from kernelexplain.kernels import (
     AttrSpace,
@@ -26,6 +20,7 @@ from kernelexplain.kernels import (
     _kernel_g_and_deriv_xp,
     _secant_multiplier_xp,
 )
+from kernelexplain.numba_backend import dinuc_shuffle_numba
 
 SequenceMode = Literal["importance", "hypothetical"]
 
@@ -101,68 +96,6 @@ def _validate_sv_onehot(km: KernelModel, alphabet_size: int) -> int:
     return seq_len
 
 
-def _dinuc_shuffle_single(
-    seq: np.ndarray, alphabet_size: int, n_shuffles: int, rng: np.random.Generator
-) -> np.ndarray:
-    """Exact Altschul–Erickson dinucleotide shuffle for any discrete alphabet."""
-    seq_len = int(seq.shape[0])
-    out = np.empty((n_shuffles, seq_len), dtype=np.uint8)
-    if seq_len <= 2:
-        out[:] = seq
-        return out
-
-    edges: list[list[int]] = [[] for _ in range(alphabet_size)]
-    for t in range(seq_len - 1):
-        edges[int(seq[t])].append(int(seq[t + 1]))
-
-    start = int(seq[0])
-    root = int(seq[seq_len - 1])
-    active = [u for u in range(alphabet_size) if u != root and len(edges[u]) > 0]
-
-    for s in range(n_shuffles):
-        last_v = [0] * alphabet_size
-        if active:
-            max_hops = len(active) + 1
-            while True:
-                for u in active:
-                    lst = edges[u]
-                    last_v[u] = lst[int(rng.integers(len(lst)))]
-                ok = True
-                for u in active:
-                    cur = u
-                    for _ in range(max_hops):
-                        if cur == root:
-                            break
-                        cur = last_v[cur]
-                    else:
-                        ok = False
-                        break
-                if ok:
-                    break
-
-        adj: list[list[int]] = []
-        for u in range(alphabet_size):
-            lst = list(edges[u])
-            if u in active:
-                lst.remove(last_v[u])
-                if len(lst) > 1:
-                    rng.shuffle(lst)
-                lst.append(last_v[u])
-            elif len(lst) > 1:
-                rng.shuffle(lst)
-            adj.append(lst)
-
-        pos = [0] * alphabet_size
-        cur = start
-        out[s, 0] = cur
-        for t in range(1, seq_len):
-            nxt = adj[cur][pos[cur]]
-            pos[cur] += 1
-            out[s, t] = nxt
-            cur = nxt
-    return out
-
-
 def dinuc_shuffle(
     sequences: str | Sequence[str] | np.ndarray,
     *,
@@ -177,15 +110,11 @@ def dinuc_shuffle(
     a_size = len(alphabet)
     codes = encode_sequence(sequences, alphabet=alphabet)
     n_q, seq_len = codes.shape
-    if numba_available() and n_q > 0:
-        from kernelexplain.numba_backend import dinuc_shuffle_numba
-
+    if n_q > 0:
         seeds = rng.integers(1, (1 << 63) - 1, size=n_q, dtype=np.int64)
         shuf = dinuc_shuffle_numba(codes, a_size, n_shuffles, seeds)
     else:
-        shuf = np.empty((n_q, n_shuffles, seq_len), dtype=np.uint8)
-        for i in range(n_q):
-            shuf[i] = _dinuc_shuffle_single(codes[i], a_size, n_shuffles, rng)
+        shuf = np.empty((0, n_shuffles, seq_len), dtype=np.uint8)
 
     if isinstance(sequences, np.ndarray):
         return shuf
@@ -257,7 +186,7 @@ def ism_sequence(
         raise ValueError(f"Sequence length {q_codes.shape[1]} != model seq_len {seq_len}.")
 
     resolved = resolve_backend(backend, work_size=n_q * km.n_support * km.n_features)
-    xp, _ = get_xp_and_erfcx(resolved)
+    xp = get_xp(resolved)
 
     is_dot = km.kernel.kind in ("linear", "poly", "sigmoid")
     delta_loss = -1.0 if is_dot else 2.0
@@ -369,7 +298,7 @@ def explain_sequence(
     # Uniform baseline path
     if reference is None or (isinstance(reference, str) and reference == "uniform"):
         resolved = resolve_backend(backend, work_size=n_q * km.n_support * km.n_features)
-        xp, _ = get_xp_and_erfcx(resolved)
+        xp = get_xp(resolved)
         sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)
         dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)
 
@@ -434,7 +363,7 @@ def explain_sequence(
         n_ref = ref_codes_3d.shape[1]
         n_pairs = n_q * n_ref
         resolved = resolve_backend(backend, work_size=n_pairs * km.n_support * km.n_features)
-        xp, _ = get_xp_and_erfcx(resolved)
+        xp = get_xp(resolved)
         sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)
         dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)
 

@@ -7,12 +7,12 @@ Instead of noisy Monte Carlo sampling (`KernelSHAP`) or 100-step numerical Riema
 ## Features
 
 - **Exact Closed-Form Integrated Gradients (`method="ig"`):**
-  - **RBF / Gaussian (including ARD anisotropic length scales):** Exact analytical solution via the scaled complementary error function `scipy.special.erfcx` (overflow/underflow-free across all $\gamma$).
+  - **RBF / Gaussian (including ARD anisotropic length scales):** Exact analytical solution via the scaled complementary error function $\mathrm{erfcx}$ (overflow/underflow-free across all $\gamma$).
   - **Linear / Polynomial / Sigmoid:** Exact closed-form secant multiplier (mathematically identical to straight-line IG).
   - **Laplacian ($L_1$):** Exact piecewise-linear interval integration along the path.
   - **Rational Quadratic & Matérn ($\nu \in \{0.5, 1.5, 2.5\}$):** Exact 1D scalar radial reduction (single `(n_sv, D)` matmul).
 - **Exact Single-Step DeepLIFT (`method="deeplift"`):** Closed-form distance-space secant attribution for all 7 kernel families.
-- **Batched CPU BLAS, parallel Numba CPU, & fused CuPy CUDA GPU acceleration (`backend="auto" | "numpy" | "numba" | "cupy"`):** Chunked BLAS/cuBLAS GEMMs plus fused Numba CPU and CuPy CUDA kernels for RBF/RQ/Matérn IG and zero-3D-tensor Laplacian DeepLIFT (and `O(D log D)` parallel Numba Laplacian IG).
+- **Parallel Numba + BLAS CPU & fused CuPy CUDA GPU acceleration (`backend="auto" | "cpu" | "cupy"`):** Chunked BLAS/cuBLAS GEMMs plus fused Numba CPU and CuPy CUDA kernels for RBF/RQ/Matérn IG and zero-3D-tensor Laplacian DeepLIFT (and `O(D log D)` parallel Numba Laplacian IG).
 - **Drop-in `scikit-learn` & `HarpeSVR` adapters:** Automatically unwraps `Pipeline` scalers (`StandardScaler`, `MinMaxScaler`, `RobustScaler`), `TransformedTargetRegressor` (`log1p`/`expm1`, custom links), `SVC(probability=True)` Platt scaling, multi-class OvO / `OneVsRestClassifier`, multi-output `KernelRidge`, and `GaussianProcessRegressor` (`normalize_y=True`, `ConstantKernel`, `WhiteKernel`, ARD kernels).
 - **Sequence & Categorical Specialization (`explain_sequence`, `ism_sequence`, `dinuc_shuffle`):**
   - Exact single-pass *in silico* mutagenesis (`[N, A, L]`) for **all 7 kernel types** and **any alphabet** (DNA, RNA, 20-aa protein, general categoricals).

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from kernelexplain.adapters import from_harpe_svr, from_sklearn, to_kernel_model
-from kernelexplain.backend import BackendName, cupy_available, numba_available
+from kernelexplain.backend import BackendName, cupy_available
 from kernelexplain.ir import KernelKind, KernelModel, KernelSpec
 from kernelexplain.kernels import AttrSpace, ExplainMethod, explain
 from kernelexplain.links import AffineTransform, LinkKind, OutputLink
@@ -39,7 +39,6 @@ __all__ = [
     "from_harpe_svr",
     "from_sklearn",
     "ism_sequence",
-    "numba_available",
     "onehot_encode_sequence",
     "to_kernel_model",
     "uniform_sequence_baseline",
