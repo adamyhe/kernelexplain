@@ -207,6 +207,28 @@ def from_sklearn(
             km.feature_names = tuple(str(c) for c in feat_names)
         return km
 
+    # Unwrap CalibratedClassifierCV(..., method="sigmoid", ensemble=False)
+    if cls_name == "CalibratedClassifierCV":
+        cal_list = getattr(estimator, "calibrated_classifiers_", None)
+        if not cal_list or len(cal_list) != 1:
+            raise ValueError(
+                "CalibratedClassifierCV requires ensemble=False (a single fitted calibrated estimator)."
+            )
+        cc = cal_list[0]
+        inner = from_sklearn(cc.estimator, output="margin")
+        if output in ("auto", "probability"):
+            cals = getattr(cc, "calibrators", [])
+            if len(cals) != 1 or not (hasattr(cals[0], "a_") and hasattr(cals[0], "b_")):
+                raise ValueError(
+                    "CalibratedClassifierCV only supports binary sigmoid (Platt) calibration."
+                )
+            inner.output_link = OutputLink(
+                kind="sigmoid",
+                platt_a=-float(cals[0].a_),
+                platt_b=-float(cals[0].b_),
+            )
+        return inner
+
     # Unwrap TransformedTargetRegressor
     if cls_name == "TransformedTargetRegressor":
         inner = from_sklearn(estimator.regressor_, output=output)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import (
@@ -202,3 +203,20 @@ def test_transformed_target_regressor_log1p_completeness() -> None:
     phi = ke.explain(ttr, x_te, reference=ref, method="ig", space="output")
     expected = ttr.predict(x_te) - ttr.predict(ref).mean()
     np.testing.assert_allclose(phi.sum(axis=1), expected, rtol=1e-10, atol=1e-10)
+
+
+def test_calibrated_classifier_cv_sigmoid_exact_probability_completeness() -> None:
+    x, y = _make_reg_data(n=100, d=6, seed=11)
+    y_bin = (y > np.median(y)).astype(int)
+    pipe = make_pipeline(StandardScaler(), SVC(kernel="rbf", C=2.0, gamma=0.2))
+    cal = CalibratedClassifierCV(pipe, method="sigmoid", ensemble=False)
+    cal.fit(x[:80], y_bin[:80])
+
+    x_te = x[80:90]
+    ref = x[:80].mean(axis=0)
+    km = ke.from_sklearn(cal, output="probability")
+    np.testing.assert_allclose(km.predict(x_te), cal.predict_proba(x_te)[:, 1], rtol=1e-11, atol=1e-11)
+
+    phi = ke.explain(cal, x_te, reference=ref, method="ig", output="probability")
+    diff_p = cal.predict_proba(x_te)[:, 1] - cal.predict_proba(ref[None, :])[0, 1]
+    np.testing.assert_allclose(phi.sum(axis=1), diff_p, rtol=1e-11, atol=1e-11)
