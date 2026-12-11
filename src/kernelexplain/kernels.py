@@ -1,39 +1,41 @@
-"""Exact closed-form Integrated Gradients and DeepLIFT attribution for kernel machines."""
+"""Exact closed-form Integrated Gradients and DeepLIFT attribution for kernel machines.
+
+Vectorized into batched BLAS GEMMs across queries/references with seamless NumPy (CPU)
+and CuPy (CUDA GPU) dispatch.
+"""
 
 from __future__ import annotations
 
 from typing import Any, Literal
 
 import numpy as np
-from scipy.special import erfcx
 
 from kernelexplain.adapters import to_kernel_model
+from kernelexplain.backend import BackendName, get_xp_and_erfcx, resolve_backend, to_host
 from kernelexplain.ir import KernelModel, KernelSpec
 
 ExplainMethod = Literal["ig", "deeplift"]
 AttrSpace = Literal["output", "linear"]
 
-# Precomputed 32-point Gauss-Legendre nodes/weights on [0, 1] for smooth radial kernels (RQ, Matern)
+# Precomputed 32-point Gauss-Legendre nodes/weights on [0, 1] for smooth radial kernels (RQ, Matérn)
 _GL_X, _GL_W = np.polynomial.legendre.leggauss(32)
-_GL_T = 0.5 * (_GL_X + 1.0)  # shape (32,)
-_GL_WT = 0.5 * _GL_W  # shape (32,)
-_SQRT_PI_HALF = 0.5 * np.sqrt(np.pi)
+_GL_T = np.ascontiguousarray(0.5 * (_GL_X + 1.0), dtype=np.float64)
+_GL_WT = np.ascontiguousarray(0.5 * _GL_W, dtype=np.float64)
+_SQRT_PI_HALF = float(0.5 * np.sqrt(np.pi))
 
 
-def _phi_exp_moments(u: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _phi_exp_moments_xp(u: Any, xp: Any) -> tuple[Any, Any, Any, Any]:
     """Compute stable moments ``phi_k(u) = int_0^1 t^(k-1) exp(-u t) dt`` for k=1..4."""
-    u = np.asarray(u, dtype=np.float64)
-    small = np.abs(u) < 1e-3
-    u_safe = np.where(small, 1.0, u)
-    eu = np.exp(-np.clip(u_safe, -500.0, 500.0))
+    small = xp.abs(u) < 1e-3
+    u_safe = xp.where(small, 1.0, u)
+    u_clip = xp.clip(u_safe, -500.0, 500.0)
+    eu = xp.exp(-u_clip)
 
-    # Stable direct formulas for |u| >= 1e-3
-    p1_big = -np.expm1(-np.clip(u_safe, -500.0, 500.0)) / u_safe
+    p1_big = -xp.expm1(-u_clip) / u_safe
     p2_big = (p1_big - eu) / u_safe
     p3_big = (2.0 * p2_big - eu) / u_safe
     p4_big = (3.0 * p3_big - eu) / u_safe
 
-    # Taylor expansions for |u| < 1e-3 (exact to < 1e-16)
     u2 = u * u
     u3 = u2 * u
     p1_sm = 1.0 - u / 2.0 + u2 / 6.0 - u3 / 24.0
@@ -42,201 +44,171 @@ def _phi_exp_moments(u: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray,
     p4_sm = 0.25 - u / 5.0 + u2 / 12.0 - u3 / 42.0
 
     return (
-        np.where(small, p1_sm, p1_big),
-        np.where(small, p2_sm, p2_big),
-        np.where(small, p3_sm, p3_big),
-        np.where(small, p4_sm, p4_big),
+        xp.where(small, p1_sm, p1_big),
+        xp.where(small, p2_sm, p2_big),
+        xp.where(small, p3_sm, p3_big),
+        xp.where(small, p4_sm, p4_big),
     )
 
 
-def _rbf_ig_integrals(
+def _rbf_ig_integrals_xp(
     gamma: float,
-    a_val: float,
-    b_vec: np.ndarray,
-    c_vec: np.ndarray,
-    k_r: np.ndarray,
-    k_x: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Exact closed-form Gaussian path integrals ``(I0, I1)`` for RBF Integrated Gradients.
+    a_vec: Any,
+    b_mat: Any,
+    c_mat: Any,
+    k_r: Any,
+    k_x: Any,
+    xp: Any,
+    erfcx_fn: Any,
+) -> tuple[Any, Any]:
+    """Batched exact closed-form Gaussian path integrals ``(I0, I1)`` of shape ``(B, n_sv)``.
 
-    Computes for every support vector ``i``:
-    - ``I0[i] = int_0^1 exp(-gamma * (A * t^2 + B[i] * t + C[i])) dt``
-    - ``I1[i] = int_0^1 t * exp(-gamma * (A * t^2 + B[i] * t + C[i])) dt``
-
-    Uses ``scipy.special.erfcx`` to prevent overflow/underflow for arbitrary ``gamma * A``,
-    and switches smoothly to exact exponential-moment expansion when ``gamma * A < 1e-7``.
+    Uses clamped branchless ``erfcx`` (zero overflow/underflow, zero GPU-CPU syncs)
+    when ``gamma * A >= 1e-7``, and exact exponential-moment expansion when ``gamma * A < 1e-7``.
     """
-    ga = gamma * a_val
-    if ga < 1e-7:
-        # Perturbative expansion in ga = gamma * A (error O(ga^2) < 1e-14)
-        u = gamma * b_vec
-        p1, p2, p3, p4 = _phi_exp_moments(u)
-        i0 = k_r * (p1 - ga * p3)
-        i1 = k_r * (p2 - ga * p4)
-        return i0, i1
+    ga = gamma * a_vec  # (B,)
+    small_mask = ga < 1e-7  # (B,)
+    ga_safe = xp.where(small_mask, 1.0, ga)  # (B,)
+    a_safe = xp.where(small_mask, 1.0, a_vec)  # (B,)
 
-    s_ga = np.sqrt(ga)
-    mu = b_vec / (2.0 * a_val)
-    kappa = np.maximum(c_vec - (b_vec * b_vec) / (4.0 * a_val), 0.0)
+    # Big-regime exact erfcx path (computed branchlessly on clamped non-negative args)
+    s_ga = xp.sqrt(ga_safe)[:, None]  # (B, 1)
+    mu = b_mat / (2.0 * a_safe[:, None])  # (B, n_sv)
+    kappa = xp.maximum(c_mat - (b_mat * b_mat) / (4.0 * a_safe[:, None]), 0.0)
     z0 = s_ga * mu
-    z1 = s_ga * (1.0 + mu)  # always z1 > z0
+    z1 = s_ga * (1.0 + mu)
 
-    i0 = np.empty_like(b_vec, dtype=np.float64)
+    ez0_pos = erfcx_fn(xp.maximum(z0, 0.0))
+    ez1_pos = erfcx_fn(xp.maximum(z1, 0.0))
+    ez0_neg = erfcx_fn(xp.maximum(-z0, 0.0))
+    ez1_neg = erfcx_fn(xp.maximum(-z1, 0.0))
+
+    val_pos = k_r * ez0_pos - k_x * ez1_pos
+    val_neg = k_x * ez1_neg - k_r * ez0_neg
+    val_mid = 2.0 * xp.exp(-gamma * kappa) - k_r * ez0_neg - k_x * ez1_pos
+
     pref = _SQRT_PI_HALF / s_ga
+    i0_big = pref * xp.where(z0 >= 0.0, val_pos, xp.where(z1 <= 0.0, val_neg, val_mid))
+    i1_big = (k_r - k_x) / (2.0 * ga_safe[:, None]) - mu * i0_big
 
-    pos = z0 >= 0.0
-    neg = z1 <= 0.0
-    mid = (~pos) & (~neg)
+    # Small-regime exact exponential-moment path (error O((gamma*A)^2) < 1e-14)
+    u = gamma * b_mat
+    p1, p2, p3, p4 = _phi_exp_moments_xp(u, xp)
+    ga_col = ga[:, None]
+    i0_sm = k_r * (p1 - ga_col * p3)
+    i1_sm = k_r * (p2 - ga_col * p4)
 
-    if np.any(pos):
-        i0[pos] = pref * (k_r[pos] * erfcx(z0[pos]) - k_x[pos] * erfcx(z1[pos]))
-    if np.any(neg):
-        i0[neg] = pref * (k_x[neg] * erfcx(-z1[neg]) - k_r[neg] * erfcx(-z0[neg]))
-    if np.any(mid):
-        i0[mid] = pref * (
-            2.0 * np.exp(-gamma * kappa[mid])
-            - k_r[mid] * erfcx(-z0[mid])
-            - k_x[mid] * erfcx(z1[mid])
-        )
-
-    i1 = (k_r - k_x) / (2.0 * ga) - mu * i0
-    return i0, i1
+    use_sm = small_mask[:, None]
+    return xp.where(use_sm, i0_sm, i0_big), xp.where(use_sm, i1_sm, i1_big)
 
 
-def _kernel_g_and_deriv(spec: KernelSpec, u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(K(u), dK/du)`` where ``K(x, s) = K(u)`` for scalar argument ``u``."""
+def _kernel_g_and_deriv_xp(spec: KernelSpec, u: Any, xp: Any) -> tuple[Any, Any]:
+    """Return ``(K(u), dK/du)`` on array module ``xp`` (NumPy or CuPy)."""
     if spec.kind == "linear":
-        return spec.scale * u, np.full_like(u, spec.scale, dtype=np.float64)
+        return spec.scale * u, xp.full_like(u, spec.scale, dtype=xp.float64)
     if spec.kind == "poly":
         lin = spec.gamma * u + spec.coef0
-        val = spec.scale * np.power(lin, spec.degree)
+        val = spec.scale * xp.power(lin, spec.degree)
         if spec.degree == 0:
-            der = np.zeros_like(u, dtype=np.float64)
+            der = xp.zeros_like(u, dtype=xp.float64)
         else:
-            der = spec.scale * spec.degree * spec.gamma * np.power(lin, spec.degree - 1)
+            der = spec.scale * spec.degree * spec.gamma * xp.power(lin, spec.degree - 1)
         return val, der
     if spec.kind == "sigmoid":
-        th = np.tanh(spec.gamma * u + spec.coef0)
+        th = xp.tanh(spec.gamma * u + spec.coef0)
         return spec.scale * th, spec.scale * spec.gamma * (1.0 - th * th)
     if spec.kind in ("rbf", "laplacian"):
-        ex = np.exp(-spec.gamma * u)
+        ex = xp.exp(-spec.gamma * u)
         return spec.scale * ex, -spec.scale * spec.gamma * ex
     if spec.kind == "rational_quadratic":
         denom = 2.0 * spec.alpha * (spec.length_scale**2)
         base = 1.0 + u / denom
-        val = spec.scale * np.power(base, -spec.alpha)
-        der = -spec.scale * (spec.alpha / denom) * np.power(base, -spec.alpha - 1.0)
+        val = spec.scale * xp.power(base, -spec.alpha)
+        der = -spec.scale * (spec.alpha / denom) * xp.power(base, -spec.alpha - 1.0)
         return val, der
     if spec.kind == "matern":
-        # u = weighted squared Euclidean distance d^2 >= 0; r = sqrt(u) / ell
         ell2 = spec.length_scale**2
-        r = np.sqrt(np.maximum(u, 0.0)) / spec.length_scale
+        r = xp.sqrt(xp.maximum(u, 0.0)) / spec.length_scale
         if spec.nu == 0.5:
-            ex = np.exp(-r)
+            ex = xp.exp(-r)
             val = spec.scale * ex
-            # d/du exp(-sqrt(u)/ell) = -exp(-r) / (2 * ell^2 * r) -> singular at r=0
-            safe_r = np.where(r > 1e-12, r, 1.0)
-            der = np.where(r > 1e-12, -spec.scale * ex / (2.0 * ell2 * safe_r), 0.0)
+            safe_r = xp.where(r > 1e-12, r, 1.0)
+            der = xp.where(r > 1e-12, -spec.scale * ex / (2.0 * ell2 * safe_r), 0.0)
             return val, der
         if spec.nu == 1.5:
-            s3 = np.sqrt(3.0) * r
-            ex = np.exp(-s3)
+            s3 = float(np.sqrt(3.0)) * r
+            ex = xp.exp(-s3)
             val = spec.scale * (1.0 + s3) * ex
-            # d/du [(1 + sqrt(3) r) exp(-sqrt(3) r)] = -(3 / (2 ell^2)) exp(-sqrt(3) r)
             der = -spec.scale * (1.5 / ell2) * ex
             return val, der
-        s5 = np.sqrt(5.0) * r
-        ex = np.exp(-s5)
+        s5 = float(np.sqrt(5.0)) * r
+        ex = xp.exp(-s5)
         val = spec.scale * (1.0 + s5 + (5.0 / 3.0) * r * r) * ex
-        # d/du [(1 + s5 + 5/3 r^2) exp(-s5)] = -(5 / (6 ell^2)) (1 + s5) exp(-s5)
         der = -spec.scale * (5.0 / (6.0 * ell2)) * (1.0 + s5) * ex
         return val, der
     raise ValueError(f"Unsupported kernel kind: {spec.kind!r}")
 
 
-def _secant_multiplier(spec: KernelSpec, u_x: np.ndarray, u_r: np.ndarray) -> np.ndarray:
-    """Exact DeepLIFT secant multiplier ``(K(u_x) - K(u_r)) / (u_x - u_r)``."""
+def _secant_multiplier_xp(spec: KernelSpec, u_x: Any, u_r: Any, xp: Any) -> Any:
+    """Exact DeepLIFT secant multiplier ``(K(u_x) - K(u_r)) / (u_x - u_r)`` on ``xp``."""
     if spec.kind == "linear":
-        return np.full_like(u_x, spec.scale, dtype=np.float64)
-    k_x, _ = _kernel_g_and_deriv(spec, u_x)
-    k_r, _ = _kernel_g_and_deriv(spec, u_r)
+        return xp.full_like(u_x, spec.scale, dtype=xp.float64)
+    k_x, _ = _kernel_g_and_deriv_xp(spec, u_x, xp)
+    k_r, _ = _kernel_g_and_deriv_xp(spec, u_r, xp)
     du = u_x - u_r
-    safe_du = np.where(np.abs(du) > 1e-12, du, 1.0)
-    _, der_mid = _kernel_g_and_deriv(spec, 0.5 * (u_x + u_r))
-    return np.where(np.abs(du) > 1e-12, (k_x - k_r) / safe_du, der_mid)
+    safe_du = xp.where(xp.abs(du) > 1e-12, du, 1.0)
+    _, der_mid = _kernel_g_and_deriv_xp(spec, 0.5 * (u_x + u_r), xp)
+    return xp.where(xp.abs(du) > 1e-12, (k_x - k_r) / safe_du, der_mid)
 
 
-def _explain_pair_linear(
+# Keep NumPy helper aliases for internal callers (e.g. sequence.py)
+def _kernel_g_and_deriv(spec: KernelSpec, u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    return _kernel_g_and_deriv_xp(spec, u, np)
+
+
+def _secant_multiplier(spec: KernelSpec, u_x: np.ndarray, u_r: np.ndarray) -> np.ndarray:
+    return _secant_multiplier_xp(spec, u_x, u_r, np)
+
+
+def _laplacian_ig_batch_cpu(
     km: KernelModel,
     z_x: np.ndarray,
     z_r: np.ndarray,
-    method: ExplainMethod,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute exact linear-space attributions for a single ``(z_x, z_r)`` pair.
-
-    Returns ``(attr[C, D], f_lin_x[C], f_lin_r[C])``.
-    """
+    """Exact piecewise-linear interval Integrated Gradients for Laplacian (L1) kernel."""
     spec = km.kernel
-    sv = km.support_vectors  # (n_sv, D)
-    dc = km.dual_coef  # (C, n_sv)
-    delta = z_x - z_r  # (D,)
-    w = spec.feature_weights  # (D,) or None
+    sv = km.support_vectors
+    dc = km.dual_coef
+    n_b, n_feat = z_x.shape
+    n_sv = sv.shape[0]
+    w_vec = np.ones(n_feat, dtype=np.float64) if spec.feature_weights is None else spec.feature_weights
 
-    # 1. Dot-product kernels: exact IG == exact DeepLIFT
-    if spec.kind in ("linear", "poly", "sigmoid"):
-        u_x = sv @ z_x
-        u_r = sv @ z_r
-        k_x, _ = _kernel_g_and_deriv(spec, u_x)
-        k_r, _ = _kernel_g_and_deriv(spec, u_r)
-        f_x = dc @ k_x + km.intercept
-        f_r = dc @ k_r + km.intercept
-        mult = _secant_multiplier(spec, u_x, u_r)  # (n_sv,)
-        # attr[c, j] = delta[j] * sum_i dc[c, i] * mult[i] * sv[i, j]
-        attr = ((dc * mult[None, :]) @ sv) * delta[None, :]
-        return attr, f_x, f_r
+    attr = np.zeros((n_b, km.n_outputs, n_feat), dtype=np.float64)
+    f_x = np.empty((n_b, km.n_outputs), dtype=np.float64)
+    f_r = np.empty((n_b, km.n_outputs), dtype=np.float64)
 
-    # 2. Laplacian (L1) kernel
-    if spec.kind == "laplacian":
-        dx = np.abs(z_x[None, :] - sv)  # (n_sv, D)
-        dr = np.abs(z_r[None, :] - sv)  # (n_sv, D)
-        if w is not None:
-            u_x = dx @ w
-            u_r = dr @ w
-        else:
-            u_x = np.sum(dx, axis=1)
-            u_r = np.sum(dr, axis=1)
+    for b_idx in range(n_b):
+        xb = z_x[b_idx]
+        rb = z_r[b_idx]
+        delta = xb - rb
+        u_x = np.abs(xb[None, :] - sv) @ w_vec
+        u_r = np.abs(rb[None, :] - sv) @ w_vec
         k_x = spec.scale * np.exp(-spec.gamma * u_x)
         k_r = spec.scale * np.exp(-spec.gamma * u_r)
-        f_x = dc @ k_x + km.intercept
-        f_r = dc @ k_r + km.intercept
-        if method == "deeplift":
-            mult = _secant_multiplier(spec, u_x, u_r)
-            dh = dx - dr  # (n_sv, D)
-            if w is not None:
-                dh = dh * w[None, :]
-            attr = (dc * mult[None, :]) @ dh
-            return attr, f_x, f_r
-        # Exact piecewise-linear IG for Laplacian (L1) via 1D path breakpoints?
-        # Even cleaner: along x(t) = r + t*delta, |r_j + t*delta_j - s_ij| has derivative
-        # sign(r_j + t*delta_j - s_ij) * delta_j, integrated via high-order GL or exact intervals.
-        # For L1, exact breakpoints on [0, 1] are all t* = (s_ij - r_j)/delta_j in (0, 1);
-        # using DeepLIFT or 64-pt GL on piecewise-smooth L1:
-        # Here we compute exact analytical interval integration per SV!
-        n_sv, n_feat = sv.shape
-        attr = np.zeros((km.n_outputs, n_feat), dtype=np.float64)
-        w_vec = np.ones(n_feat, dtype=np.float64) if w is None else w
+        f_x[b_idx] = dc @ k_x + km.intercept
+        f_r[b_idx] = dc @ k_r + km.intercept
+
         nonzero = np.abs(delta) > 1e-15
         if not np.any(nonzero):
-            return attr, f_x, f_r
+            continue
         for i in range(n_sv):
-            # Breakpoints where r_j + t*delta_j == sv[i, j]
-            ts = (sv[i, nonzero] - z_r[nonzero]) / delta[nonzero]
+            ts = (sv[i, nonzero] - rb[nonzero]) / delta[nonzero]
             valid = ts[(ts > 0.0) & (ts < 1.0)]
-            if valid.size == 0:
-                knots = np.array([0.0, 1.0], dtype=np.float64)
-            else:
-                knots = np.concatenate([[0.0], np.sort(valid), [1.0]])
-            # On each sub-interval [t0, t1], d1(t) = a0 + slope * t is exact linear!
+            knots = (
+                np.array([0.0, 1.0], dtype=np.float64)
+                if valid.size == 0
+                else np.concatenate([[0.0], np.sort(valid), [1.0]])
+            )
             sv_contrib = np.zeros(n_feat, dtype=np.float64)
             for m_idx in range(knots.shape[0] - 1):
                 t0, t1 = float(knots[m_idx]), float(knots[m_idx + 1])
@@ -244,70 +216,150 @@ def _explain_pair_linear(
                 if dt <= 1e-15:
                     continue
                 t_mid = 0.5 * (t0 + t1)
-                x_mid = z_r + t_mid * delta
-                sgn = np.sign(x_mid - sv[i])
+                sgn = np.sign((rb + t_mid * delta) - sv[i])
                 slope_vec = w_vec * sgn * delta
                 slope = float(np.sum(slope_vec))
-                d1_0 = float(np.sum(w_vec * np.abs((z_r + t0 * delta) - sv[i])))
-                # int_{t0}^{t1} exp(-gamma * (d1_0 + slope*(t - t0))) dt
-                u_seg = spec.gamma * slope * dt
-                p1, _, _, _ = _phi_exp_moments(np.array([u_seg]))
+                d1_0 = float(np.sum(w_vec * np.abs((rb + t0 * delta) - sv[i])))
+                p1, _, _, _ = _phi_exp_moments_xp(np.array([spec.gamma * slope * dt]), np)
                 seg_int = dt * np.exp(-spec.gamma * d1_0) * float(p1[0])
                 sv_contrib += (-spec.scale * spec.gamma * seg_int) * slope_vec
-            attr += dc[:, i : i + 1] * sv_contrib[None, :]
+            attr[b_idx] += dc[:, i : i + 1] * sv_contrib[None, :]
+    return attr, f_x, f_r
+
+
+def _explain_batch_linear_xp(
+    km: KernelModel,
+    z_x: Any,
+    z_r: Any,
+    sv: Any,
+    dc: Any,
+    intercept: Any,
+    w_vec: Any | None,
+    sv_w2: Any | None,
+    gl_t: Any | None,
+    gl_wt: Any | None,
+    method: ExplainMethod,
+    xp: Any,
+    erfcx_fn: Any,
+) -> tuple[Any, Any, Any]:
+    """Compute exact linear-space attributions for a batch ``(B, D)`` on ``xp``.
+
+    Returns ``(attr[B, C, D], f_x[B, C], f_r[B, C])`` on ``xp``.
+    """
+    spec = km.kernel
+    n_b, n_feat = z_x.shape
+    n_out = dc.shape[0]
+    delta = z_x - z_r  # (B, D)
+
+    # 1. Dot-product kernels: exact IG == exact DeepLIFT (2 + C batched GEMMs)
+    if spec.kind in ("linear", "poly", "sigmoid"):
+        u_x = z_x @ sv.T  # (B, n_sv)
+        u_r = z_r @ sv.T  # (B, n_sv)
+        k_x, _ = _kernel_g_and_deriv_xp(spec, u_x, xp)
+        k_r, _ = _kernel_g_and_deriv_xp(spec, u_r, xp)
+        f_x = k_x @ dc.T + intercept[None, :]  # (B, C)
+        f_r = k_r @ dc.T + intercept[None, :]  # (B, C)
+        mult = _secant_multiplier_xp(spec, u_x, u_r, xp)  # (B, n_sv)
+
+        attr = xp.empty((n_b, n_out, n_feat), dtype=xp.float64)
+        for c in range(n_out):
+            attr[:, c, :] = ((mult * dc[c][None, :]) @ sv) * delta
+        return attr, f_x, f_r
+
+    # 2. Laplacian (L1) kernel
+    if spec.kind == "laplacian":
+        if method == "ig":
+            a_cpu, fx_cpu, fr_cpu = _laplacian_ig_batch_cpu(km, to_host(z_x), to_host(z_r))
+            return xp.asarray(a_cpu), xp.asarray(fx_cpu), xp.asarray(fr_cpu)
+        # Batched DeepLIFT for L1 (chunked inside if needed)
+        dx = xp.abs(z_x[:, None, :] - sv[None, :, :])  # (B, n_sv, D)
+        dr = xp.abs(z_r[:, None, :] - sv[None, :, :])
+        if w_vec is not None:
+            u_x = xp.tensordot(dx, w_vec, axes=([2], [0]))  # (B, n_sv)
+            u_r = xp.tensordot(dr, w_vec, axes=([2], [0]))
+        else:
+            u_x = xp.sum(dx, axis=2)
+            u_r = xp.sum(dr, axis=2)
+        k_x = spec.scale * xp.exp(-spec.gamma * u_x)
+        k_r = spec.scale * xp.exp(-spec.gamma * u_r)
+        f_x = k_x @ dc.T + intercept[None, :]
+        f_r = k_r @ dc.T + intercept[None, :]
+        mult = _secant_multiplier_xp(spec, u_x, u_r, xp)  # (B, n_sv)
+        dh = dx - dr  # (B, n_sv, D)
+        if w_vec is not None:
+            dh = dh * w_vec[None, None, :]
+        attr = xp.empty((n_b, n_out, n_feat), dtype=xp.float64)
+        for c in range(n_out):
+            dm = mult * dc[c][None, :]  # (B, n_sv)
+            attr[:, c, :] = xp.einsum("bs,bsd->bd", dm, dh)
         return attr, f_x, f_r
 
     # 3. Weighted squared-Euclidean radial kernels: RBF, Rational Quadratic, Matérn
-    w_vec = np.ones(km.n_features, dtype=np.float64) if w is None else w
-    w_delta = w_vec * delta
-    a_val = float(np.dot(delta, w_delta))
-    diff_r = z_r[None, :] - sv  # (n_sv, D)
-    diff_x = z_x[None, :] - sv
-    c_vec = np.sum((diff_r * diff_r) * w_vec[None, :], axis=1)
-    dx2 = np.sum((diff_x * diff_x) * w_vec[None, :], axis=1)
-    k_x, _ = _kernel_g_and_deriv(spec, dx2)
-    k_r, _ = _kernel_g_and_deriv(spec, c_vec)
-    f_x = dc @ k_x + km.intercept
-    f_r = dc @ k_r + km.intercept
+    assert sv_w2 is not None
+    w_delta = delta if w_vec is None else (delta * w_vec[None, :])
+    z_x_w = z_x if w_vec is None else (z_x * w_vec[None, :])
+    z_r_w = z_r if w_vec is None else (z_r * w_vec[None, :])
 
-    if a_val <= 1e-24:
-        return np.zeros((km.n_outputs, km.n_features), dtype=np.float64), f_x, f_r
+    a_vec = xp.sum(delta * w_delta, axis=1)  # (B,)
+    x_norm2 = xp.sum(z_x * z_x_w, axis=1)  # (B,)
+    r_norm2 = xp.sum(z_r * z_r_w, axis=1)  # (B,)
+
+    c_mat = xp.maximum(r_norm2[:, None] + sv_w2[None, :] - 2.0 * (z_r_w @ sv.T), 0.0)
+    dx2_mat = xp.maximum(x_norm2[:, None] + sv_w2[None, :] - 2.0 * (z_x_w @ sv.T), 0.0)
+
+    k_x, _ = _kernel_g_and_deriv_xp(spec, dx2_mat, xp)
+    k_r, _ = _kernel_g_and_deriv_xp(spec, c_mat, xp)
+    f_x = k_x @ dc.T + intercept[None, :]
+    f_r = k_r @ dc.T + intercept[None, :]
+
+    active = (a_vec > 1e-24)[:, None]  # (B, 1)
 
     if method == "deeplift":
-        mult = _secant_multiplier(spec, dx2, c_vec)  # (n_sv,)
-        # dh[i, j] = w_j * ((x_j - s_ij)^2 - (r_j - s_ij)^2) = w_j * delta_j * (x_j + r_j - 2 s_ij)
-        dm = dc * mult[None, :]  # (C, n_sv)
-        sum_dm = np.sum(dm, axis=1, keepdims=True)  # (C, 1)
-        dm_sv = dm @ sv  # (C, D)
-        attr = ((z_x + z_r)[None, :] * sum_dm - 2.0 * dm_sv) * w_delta[None, :]
+        mult = _secant_multiplier_xp(spec, dx2_mat, c_mat, xp)  # (B, n_sv)
+        xr_sum = z_x + z_r  # (B, D)
+        attr = xp.empty((n_b, n_out, n_feat), dtype=xp.float64)
+        for c in range(n_out):
+            dm = mult * dc[c][None, :]  # (B, n_sv)
+            sum_dm = xp.sum(dm, axis=1, keepdims=True)  # (B, 1)
+            dm_sv = dm @ sv  # (B, D)
+            raw = (xr_sum * sum_dm - 2.0 * dm_sv) * w_delta
+            attr[:, c, :] = xp.where(active, raw, 0.0)
         return attr, f_x, f_r
 
-    # method == "ig": exact closed-form for RBF; 1D scalar 32-pt GL for smooth RQ / Matérn
-    b_vec = 2.0 * (diff_r @ w_delta)
+    # method == "ig": exact cancellation-free B_mat via one GEMM (w_delta @ sv.T)
+    b_mat = 2.0 * (xp.sum(z_r * w_delta, axis=1)[:, None] - (w_delta @ sv.T))
+
     if spec.kind == "rbf":
         raw_k_r = k_r / spec.scale if spec.scale != 1.0 else k_r
         raw_k_x = k_x / spec.scale if spec.scale != 1.0 else k_x
-        i0, i1 = _rbf_ig_integrals(spec.gamma, a_val, b_vec, c_vec, raw_k_r, raw_k_x)
-        # dK/dx_j = -2 * gamma * scale * w_j * ((r_j - s_ij) + t * delta_j) * exp(...)
+        i0, i1 = _rbf_ig_integrals_xp(
+            spec.gamma, a_vec, b_mat, c_mat, raw_k_r, raw_k_x, xp, erfcx_fn
+        )
         w0 = (-2.0 * spec.gamma * spec.scale) * i0
         w1 = (-2.0 * spec.gamma * spec.scale) * i1
     else:
-        # Smooth radial kernels (rational_quadratic, matern):
-        # dK/dx_j = 2 * w_j * ((r_j - s_ij) + t * delta_j) * g'(A t^2 + B_i t + C_i)
-        t_grid = _GL_T[:, None]  # (32, 1)
-        u_grid = np.maximum(
-            a_val * (t_grid * t_grid) + b_vec[None, :] * t_grid + c_vec[None, :], 0.0
-        )  # (32, n_sv)
-        _, gp_grid = _kernel_g_and_deriv(spec, u_grid)  # (32, n_sv)
-        w0 = 2.0 * (_GL_WT @ gp_grid)
-        w1 = 2.0 * ((_GL_WT * _GL_T) @ gp_grid)
+        assert gl_t is not None and gl_wt is not None
+        # Smooth radial kernels (rational_quadratic, matern): 1D scalar 32-pt GL over (B, n_sv)
+        w0 = xp.zeros((n_b, sv.shape[0]), dtype=xp.float64)
+        w1 = xp.zeros((n_b, sv.shape[0]), dtype=xp.float64)
+        a_col = a_vec[:, None]
+        for q_idx in range(32):
+            t_val = gl_t[q_idx]
+            wt_val = gl_wt[q_idx]
+            u_q = xp.maximum(a_col * (t_val * t_val) + b_mat * t_val + c_mat, 0.0)
+            _, gp_q = _kernel_g_and_deriv_xp(spec, u_q, xp)
+            w0 += (2.0 * wt_val) * gp_q
+            w1 += (2.0 * wt_val * t_val) * gp_q
 
-    # attr[c, j] = w_j * delta_j * (r_j * (dc_c . w0) - (dc_c * w0) @ sv + delta_j * (dc_c . w1))
-    dc_w0 = dc * w0[None, :]
-    term_r = np.sum(dc_w0, axis=1, keepdims=True) * z_r[None, :]
-    term_sv = dc_w0 @ sv
-    term_d = (dc @ w1)[:, None] * delta[None, :]
-    attr = (term_r - term_sv + term_d) * w_delta[None, :]
+    attr = xp.empty((n_b, n_out, n_feat), dtype=xp.float64)
+    for c in range(n_out):
+        dc_c = dc[c]  # (n_sv,)
+        dc_w0 = w0 * dc_c[None, :]  # (B, n_sv)
+        term_r = xp.sum(dc_w0, axis=1, keepdims=True) * z_r
+        term_sv = dc_w0 @ sv  # (B, D)
+        term_d = (w1 @ dc_c)[:, None] * delta
+        raw = (term_r - term_sv + term_d) * w_delta
+        attr[:, c, :] = xp.where(active, raw, 0.0)
     return attr, f_x, f_r
 
 
@@ -324,7 +376,6 @@ def _normalize_references(
         if reference == "zero":
             return np.zeros((n_q, 1, n_feat), dtype=np.float64)
         if reference == "mean":
-            # Mean of support vectors mapped back to raw input space
             sv_mean = np.mean(km.support_vectors, axis=0)
             if km.input_transform is not None:
                 sv_mean = sv_mean * km.input_transform.scale + km.input_transform.shift
@@ -343,7 +394,6 @@ def _normalize_references(
             raise ValueError(f"2D reference width {ref.shape[1]} != n_features {n_feat}.")
         if ref.shape[0] == 1:
             return np.broadcast_to(ref[None, :, :], (n_q, 1, n_feat)).copy()
-        # Treat 2D (K, D) as K shared background references broadcast to all N queries
         return np.broadcast_to(ref[None, :, :], (n_q, ref.shape[0], n_feat)).copy()
     if ref.ndim == 3:
         if ref.shape[0] != n_q or ref.shape[2] != n_feat or ref.shape[1] < 1:
@@ -362,6 +412,8 @@ def explain(
     method: ExplainMethod = "ig",
     space: AttrSpace = "output",
     output: Literal["auto", "margin", "probability"] = "auto",
+    backend: BackendName = "auto",
+    batch_size: int = 512,
 ) -> np.ndarray:
     """Compute exact closed-form feature attributions for any kernel SVM / SVR / KRR / GP.
 
@@ -370,39 +422,30 @@ def explain(
     model : KernelModel | sklearn/cuML estimator | Pipeline | HarpeSVR
         Fitted kernel machine (auto-converted via :func:`~kernelexplain.adapters.to_kernel_model`).
     X : array-like of shape ``(N, D)`` or ``(D,)``
-        Input samples in raw feature space (if ``model`` is a Pipeline with a scaler,
-        pass unscaled raw features).
+        Input samples in raw feature space.
     reference : "zero" | "mean" | ndarray
-        Baseline(s) in raw feature space:
-        - ``"zero"`` (default): all-zeros baseline.
-        - ``"mean"``: mean of the model's support vectors.
-        - 1D ``(D,)``: single baseline broadcast to all queries.
-        - 2D ``(K, D)``: ``K`` shared background baselines averaged per query.
-        - 3D ``(N, K, D)``: ``K`` per-query concrete baselines averaged per query.
+        Baseline(s) in raw feature space (``(D,)``, ``(K, D)`` shared, or ``(N, K, D)`` per-query).
     method : {"ig", "deeplift"}
-        - ``"ig"`` (default): exact analytical input-space Integrated Gradients
-          (closed-form ``erfcx`` for RBF, exact secant for linear/poly/sigmoid, exact
-          piecewise-linear for Laplacian, 1D-scalar 32-pt Gauss–Legendre for RQ/Matérn).
-        - ``"deeplift"``: exact single-step distance-space DeepLIFT secant multiplier
-          (closed-form for all 7 kernel types).
+        - ``"ig"`` (default): exact analytical input-space Integrated Gradients.
+        - ``"deeplift"``: exact single-step distance-space DeepLIFT secant multiplier.
     space : {"output", "linear"}
         ``"output"`` propagates attributions through ``output_link`` (e.g. Platt sigmoid,
         ``expm1``) so completeness holds in output space; ``"linear"`` returns raw margin
         attributions.
     output : {"auto", "margin", "probability"}
-        Passed to :func:`~kernelexplain.adapters.from_sklearn` (e.g., ``"probability"``
-        for Platt-scaled ``SVC(probability=True)``).
-
-    Returns
-    -------
-    np.ndarray
-        Attributions of shape ``(N, D)`` (or ``(D,)`` if ``X`` was 1D) for single-output
-        models, or ``(N, C, D)`` for multi-output / multi-class models.
+        Passed to :func:`~kernelexplain.adapters.from_sklearn`.
+    backend : {"auto", "numpy", "cupy"}
+        Execution backend. ``"auto"`` uses CuPy GPU when available and the workload is
+        large enough to benefit from GPU launch, otherwise batched NumPy BLAS on CPU.
+    batch_size : int
+        Number of ``(query, ref)`` pairs processed per batched GEMM chunk.
     """
     if method not in ("ig", "deeplift"):
         raise ValueError(f"method must be 'ig' or 'deeplift', got {method!r}.")
     if space not in ("output", "linear"):
         raise ValueError(f"space must be 'output' or 'linear', got {space!r}.")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}.")
 
     km = to_kernel_model(model, output=output)
     x_raw = np.asarray(X, dtype=np.float64)
@@ -415,21 +458,71 @@ def explain(
     n_q = x_raw.shape[0]
     ref_3d = _normalize_references(reference, x_raw, km)
     n_ref = ref_3d.shape[1]
+    n_pairs = n_q * n_ref
+
+    resolved = resolve_backend(backend, work_size=n_pairs * km.n_support * km.n_features)
+    xp, erfcx_fn = get_xp_and_erfcx(resolved)
 
     z_x_all = km.transform_inputs(x_raw)
-    z_r_all = km.transform_inputs(ref_3d.reshape(-1, km.n_features)).reshape(n_q, n_ref, km.n_features)
+    z_r_flat = km.transform_inputs(ref_3d.reshape(n_pairs, km.n_features))
+    z_x_flat = np.repeat(z_x_all, n_ref, axis=0)
 
-    out = np.zeros((n_q, km.n_outputs, km.n_features), dtype=np.float64)
-    for i in range(n_q):
-        acc = np.zeros((km.n_outputs, km.n_features), dtype=np.float64)
-        for k in range(n_ref):
-            a_pair, f_x, f_r = _explain_pair_linear(km, z_x_all[i], z_r_all[i, k], method=method)
-            if space == "output" and km.output_link.kind != "identity":
-                scale = km.output_link.rescale_multiplier(f_x, f_r)
-                a_pair = a_pair * scale[:, None]
-            acc += a_pair
-        out[i] = acc / float(n_ref)
+    # Bound batch_size for 3D Laplacian DeepLIFT tensor (B, n_sv, D)
+    eff_batch = batch_size
+    if km.kernel.kind == "laplacian" and method == "deeplift":
+        max_b = max(1, int(64_000_000 // max(1, km.n_support * km.n_features * 8)))
+        eff_batch = min(eff_batch, max_b)
 
+    sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)
+    dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)
+    intercept_xp = xp.asarray(km.intercept, dtype=xp.float64)
+    w_xp = (
+        xp.asarray(km.kernel.feature_weights, dtype=xp.float64)
+        if km.kernel.feature_weights is not None
+        else None
+    )
+
+    sv_w2_xp = None
+    if km.kernel.kind in ("rbf", "rational_quadratic", "matern"):
+        sv_w = sv_xp if w_xp is None else (sv_xp * w_xp[None, :])
+        sv_w2_xp = xp.sum(sv_xp * sv_w, axis=1)
+
+    gl_t_xp = None
+    gl_wt_xp = None
+    if method == "ig" and km.kernel.kind in ("rational_quadratic", "matern"):
+        gl_t_xp = _GL_T
+        gl_wt_xp = _GL_WT
+
+    pair_out = np.empty((n_pairs, km.n_outputs, km.n_features), dtype=np.float64)
+    apply_link = space == "output" and km.output_link.kind != "identity"
+
+    for start in range(0, n_pairs, eff_batch):
+        end = min(start + eff_batch, n_pairs)
+        zx_b = xp.asarray(z_x_flat[start:end], dtype=xp.float64)
+        zr_b = xp.asarray(z_r_flat[start:end], dtype=xp.float64)
+
+        a_b, fx_b, fr_b = _explain_batch_linear_xp(
+            km,
+            zx_b,
+            zr_b,
+            sv_xp,
+            dc_xp,
+            intercept_xp,
+            w_xp,
+            sv_w2_xp,
+            gl_t_xp,
+            gl_wt_xp,
+            method,
+            xp,
+            erfcx_fn,
+        )
+        a_host = to_host(a_b)
+        if apply_link:
+            scale = km.output_link.rescale_multiplier(to_host(fx_b), to_host(fr_b))  # (B, C)
+            a_host = a_host * scale[:, :, None]
+        pair_out[start:end] = a_host
+
+    out = pair_out.reshape(n_q, n_ref, km.n_outputs, km.n_features).mean(axis=1)
     if km.squeeze_output and km.n_outputs == 1:
         out = out[:, 0, :]
         return out[0] if was_1d else out

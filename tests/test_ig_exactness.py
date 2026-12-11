@@ -113,3 +113,35 @@ def test_all_kernels_ig_and_deeplift_completeness_and_quadrature(kernel: KernelS
         # Laplacian has piecewise-smooth kinks, so verify against dense midpoint quadrature
         expected = _numerical_ig(km, x, r, n_steps=400, eps=1e-7)[0]
         np.testing.assert_allclose(phi_ig, expected, rtol=1e-3, atol=1e-3)
+
+    # Verify exact CuPy GPU parity when CuPy is available
+    if ke.cupy_available():
+        x_batch = rng.normal(0.2, 0.9, size=(12, n_feat))
+        r_batch = rng.normal(0.0, 0.5, size=(3, n_feat))
+        for m in ("ig", "deeplift"):
+            p_np = ke.explain(km, x_batch, reference=r_batch, method=m, backend="numpy", batch_size=5)
+            p_cp = ke.explain(km, x_batch, reference=r_batch, method=m, backend="cupy", batch_size=5)
+            np.testing.assert_allclose(p_cp, p_np, rtol=1e-11, atol=1e-11)
+
+
+def test_rbf_ig_and_deeplift_mixed_regime_cupy_parity() -> None:
+    if not ke.cupy_available():
+        pytest.skip("CuPy unavailable")
+    rng = np.random.default_rng(77)
+    n_sv, n_feat = 60, 8
+    km = KernelModel(
+        support_vectors=rng.normal(0.0, 1.0, size=(n_sv, n_feat)),
+        dual_coef=rng.normal(0.0, 0.7, size=(2, n_sv)),
+        intercept=np.array([0.1, -0.2]),
+        kernel=KernelSpec(kind="rbf", gamma=1.5, scale=1.3, feature_weights=rng.uniform(0.3, 2.0, n_feat)),
+        squeeze_output=False,
+    )
+    r = rng.normal(0.0, 0.5, size=(10, n_feat))
+    x = r.copy()
+    # Mix exact-zero, tiny perturbation (ga < 1e-7), and large perturbation (ga >> 1) in one batch
+    x[1:4] += 1e-5 * rng.normal(size=(3, n_feat))
+    x[4:] += 2.0 * rng.normal(size=(6, n_feat))
+    for m in ("ig", "deeplift"):
+        p_np = ke.explain(km, x, reference=r[:, None, :], method=m, backend="numpy", batch_size=4)
+        p_cp = ke.explain(km, x, reference=r[:, None, :], method=m, backend="cupy", batch_size=4)
+        np.testing.assert_allclose(p_cp, p_np, rtol=1e-11, atol=1e-11)

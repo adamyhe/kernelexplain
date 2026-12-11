@@ -1,4 +1,8 @@
-"""Exact single-pass sequence attribution (DeepLIFT / hypothetical) and ISM for any alphabet."""
+"""Exact single-pass sequence attribution (DeepLIFT / hypothetical) and ISM for any alphabet.
+
+Vectorized into batched BLAS GEMMs across sequences/references with seamless NumPy (CPU)
+and CuPy (CUDA GPU) dispatch.
+"""
 
 from __future__ import annotations
 
@@ -8,8 +12,14 @@ from typing import Any, Literal
 import numpy as np
 
 from kernelexplain.adapters import to_kernel_model
+from kernelexplain.backend import BackendName, get_xp_and_erfcx, resolve_backend, to_host
 from kernelexplain.ir import KernelModel
-from kernelexplain.kernels import AttrSpace, _kernel_g_and_deriv, _secant_multiplier
+from kernelexplain.kernels import (
+    AttrSpace,
+    _kernel_g_and_deriv,
+    _kernel_g_and_deriv_xp,
+    _secant_multiplier_xp,
+)
 
 SequenceMode = Literal["importance", "hypothetical"]
 
@@ -68,23 +78,21 @@ def onehot_encode_sequence(
     return out
 
 
-def _decode_sv_onehot(km: KernelModel, alphabet_size: int) -> np.ndarray:
-    """Decode position-major one-hot support vectors ``[n_sv, L * A]`` into ``uint8[n_sv, L]``."""
+def _validate_sv_onehot(km: KernelModel, alphabet_size: int) -> int:
+    """Validate that support vectors are position-major 0/1 one-hot and return ``seq_len``."""
     if km.n_features % alphabet_size != 0:
         raise ValueError(
             f"Model n_features={km.n_features} is not divisible by alphabet_size={alphabet_size}."
         )
     seq_len = km.n_features // alphabet_size
     sv_3d = km.support_vectors.reshape(km.n_support, seq_len, alphabet_size)
-    codes = np.argmax(sv_3d, axis=2).astype(np.uint8)
-    # Verify support vectors are clean 0/1 one-hot rows
     row_sums = np.sum(sv_3d, axis=2)
     max_vals = np.max(sv_3d, axis=2)
     if not (np.allclose(row_sums, 1.0, atol=1e-6) and np.allclose(max_vals, 1.0, atol=1e-6)):
         raise ValueError(
             "sequence attribution/ISM requires position-major one-hot support vectors (shape [n_sv, L*A])."
         )
-    return codes
+    return seq_len
 
 
 def _dinuc_shuffle_single(
@@ -213,64 +221,85 @@ def ism_sequence(
     alphabet: str = "ACGT",
     space: AttrSpace = "output",
     output: Literal["auto", "margin", "probability"] = "auto",
+    backend: BackendName = "auto",
+    batch_size: int = 512,
 ) -> np.ndarray:
     """Exact single-pass *in silico* mutagenesis ``[N, A, L]`` for any one-hot kernel machine.
 
-    Exploits the fact that a single-position mutation changes a support vector's scalar
-    kernel argument ``u_i`` by only two non-zero shifts (``delta_loss`` when ``sv[i, p] == x_p``,
-    ``delta_gain`` when ``sv[i, p] == b``), achieving exact ISM in a single pass for **all**
-    7 kernel types (RBF, Laplacian, Linear, Polynomial, Sigmoid, Rational Quadratic, Matérn).
+    Uses batched BLAS GEMMs across sequences (NumPy CPU or CuPy CUDA GPU) for all 7
+    kernel types (RBF, Laplacian, Linear, Polynomial, Sigmoid, Rational Quadratic, Matérn).
     """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}.")
     km = to_kernel_model(model, output=output)
     if km.kernel.feature_weights is not None or km.input_transform is not None:
         raise ValueError("ism_sequence requires unweighted one-hot sequences without input scaling.")
     a_size = len(alphabet)
-    sv_codes = _decode_sv_onehot(km, a_size)
+    seq_len = _validate_sv_onehot(km, a_size)
     q_codes = encode_sequence(sequences, alphabet=alphabet)
     was_single = isinstance(sequences, str) or (
         isinstance(sequences, np.ndarray) and sequences.ndim == 1
     )
-    n_q, seq_len = q_codes.shape
-    if seq_len != sv_codes.shape[1]:
-        raise ValueError(f"Sequence length {seq_len} != model seq_len {sv_codes.shape[1]}.")
+    n_q = q_codes.shape[0]
+    if q_codes.shape[1] != seq_len:
+        raise ValueError(f"Sequence length {q_codes.shape[1]} != model seq_len {seq_len}.")
+
+    resolved = resolve_backend(backend, work_size=n_q * km.n_support * km.n_features)
+    xp, _ = get_xp_and_erfcx(resolved)
 
     is_dot = km.kernel.kind in ("linear", "poly", "sigmoid")
     delta_loss = -1.0 if is_dot else 2.0
     delta_gain = 1.0 if is_dot else -2.0
 
-    # Precompute one-hot indicator [n_sv, A, L] for fast matmul accumulation
-    sv_oh = km.support_vectors.reshape(km.n_support, seq_len, a_size)  # (n_sv, L, A)
-    sv_oh_flat = np.ascontiguousarray(sv_oh.reshape(km.n_support, seq_len * a_size))
+    sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)  # (n_sv, L * A)
+    dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)  # (C, n_sv)
+    intercept_host = km.intercept
+    q_oh_all = onehot_encode_sequence(q_codes, alphabet=alphabet, dtype=np.float64)
 
     deltas = np.zeros((n_q, km.n_outputs, a_size, seq_len), dtype=np.float64)
-    for j in range(n_q):
-        matches = np.sum(sv_codes == q_codes[j : j + 1, :], axis=1).astype(np.float64)
-        u = matches if is_dot else 2.0 * (float(seq_len) - matches)
-        k_ref, _ = _kernel_g_and_deriv(km.kernel, u)
-        k_loss, _ = _kernel_g_and_deriv(km.kernel, np.maximum(u + delta_loss, 0.0) if not is_dot else u + delta_loss)
-        k_gain, _ = _kernel_g_and_deriv(km.kernel, np.maximum(u + delta_gain, 0.0) if not is_dot else u + delta_gain)
+    p_idx = np.arange(seq_len)[None, :]
+    apply_link = space == "output" and km.output_link.kind != "identity"
 
-        w_loss = km.dual_coef * (k_loss - k_ref)[None, :]  # (C, n_sv)
-        w_gain = km.dual_coef * (k_gain - k_ref)[None, :]  # (C, n_sv)
+    for start in range(0, n_q, batch_size):
+        end = min(start + batch_size, n_q)
+        b_n = end - start
+        q_oh_b = xp.asarray(q_oh_all[start:end], dtype=xp.float64)  # (B, L * A)
+        q_c_b = q_codes[start:end]  # host uint8 (B, L)
 
-        # Accumulate M_loss[C, L, A] and M_gain[C, L, A] via two tiny matmuls
-        m_loss = (w_loss @ sv_oh_flat).reshape(km.n_outputs, seq_len, a_size)
-        m_gain = (w_gain @ sv_oh_flat).reshape(km.n_outputs, seq_len, a_size)
+        # Exact per-sequence match counts via 1 GEMM!
+        matches = q_oh_b @ sv_xp.T  # (B, n_sv)
+        u = matches if is_dot else xp.maximum(2.0 * (float(seq_len) - matches), 0.0)
+        u_loss = u + delta_loss if is_dot else xp.maximum(u + delta_loss, 0.0)
+        u_gain = u + delta_gain if is_dot else xp.maximum(u + delta_gain, 0.0)
 
-        p_idx = np.arange(seq_len)
-        ref_loss = m_loss[:, p_idx, q_codes[j]]  # (C, L)
-        delta_lin = ref_loss[:, None, :] + np.swapaxes(m_gain, 1, 2)  # (C, A, L)
-        delta_lin[:, q_codes[j], p_idx] = 0.0
+        k_ref, _ = _kernel_g_and_deriv_xp(km.kernel, u, xp)
+        k_loss, _ = _kernel_g_and_deriv_xp(km.kernel, u_loss, xp)
+        k_gain, _ = _kernel_g_and_deriv_xp(km.kernel, u_gain, xp)
 
-        if space == "output" and km.output_link.kind != "identity":
-            f_ref = km.dual_coef @ k_ref + km.intercept  # (C,)
-            y_ref = km.output_link.apply(f_ref)[:, None, None]
-            y_mut = km.output_link.apply(f_ref[:, None, None] + delta_lin)
-            d_out = y_mut - y_ref
-            d_out[:, q_codes[j], p_idx] = 0.0
-            deltas[j] = d_out
-        else:
-            deltas[j] = delta_lin
+        dk_loss = k_loss - k_ref  # (B, n_sv)
+        dk_gain = k_gain - k_ref  # (B, n_sv)
+        f_ref_host = to_host(k_ref @ dc_xp.T) + intercept_host[None, :] if apply_link else None
+
+        row_b = np.arange(b_n)[:, None]
+        for c in range(km.n_outputs):
+            dc_c = dc_xp[c][None, :]
+            m_loss = to_host((dk_loss * dc_c) @ sv_xp).reshape(b_n, seq_len, a_size)
+            m_gain = to_host((dk_gain * dc_c) @ sv_xp).reshape(b_n, seq_len, a_size)
+
+            ref_loss = m_loss[row_b, p_idx, q_c_b]  # (B, L)
+            delta_lin = ref_loss[:, None, :] + np.swapaxes(m_gain, 1, 2)  # (B, A, L)
+            delta_lin[row_b, q_c_b, p_idx] = 0.0
+
+            if apply_link:
+                assert f_ref_host is not None
+                f_ref_c = f_ref_host[:, c]
+                y_ref = km.output_link.apply(f_ref_c)[:, None, None]
+                y_mut = km.output_link.apply(f_ref_c[:, None, None] + delta_lin)
+                d_out = y_mut - y_ref
+                d_out[row_b, q_c_b, p_idx] = 0.0
+                deltas[start:end, c] = d_out
+            else:
+                deltas[start:end, c] = delta_lin
 
     if km.squeeze_output and km.n_outputs == 1:
         deltas = deltas[:, 0, :, :]
@@ -289,15 +318,21 @@ def explain_sequence(
     random_state: int = 42,
     space: AttrSpace = "output",
     output: Literal["auto", "margin", "probability"] = "auto",
+    backend: BackendName = "auto",
+    batch_size: int = 512,
 ) -> np.ndarray:
     """Exact single-pass DeepLIFT / GkmExplain sequence attribution ``[N, A, L]`` for any alphabet.
 
+    Uses batched BLAS GEMMs across queries/references (NumPy CPU or CuPy CUDA GPU).
     Supports ``reference="uniform"`` (analytical uniform expectation, exact zero-mean
     hypotheticals for TF-MoDISco), ``reference="dinuc_shuffle"`` (Altschul–Erickson
     dinucleotide shuffles), or concrete WT / background reference sequences.
     """
     if mode not in ("importance", "hypothetical"):
         raise ValueError(f"mode must be 'importance' or 'hypothetical', got {mode!r}.")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}.")
+
     km = to_kernel_model(model, output=output)
     if km.kernel.feature_weights is not None or km.input_transform is not None:
         raise ValueError(
@@ -305,49 +340,60 @@ def explain_sequence(
         )
 
     a_size = len(alphabet)
-    sv_codes = _decode_sv_onehot(km, a_size)
+    seq_len = _validate_sv_onehot(km, a_size)
     q_codes = encode_sequence(sequences, alphabet=alphabet)
     was_single = isinstance(sequences, str) or (
         isinstance(sequences, np.ndarray) and sequences.ndim == 1
     )
-    n_q, seq_len = q_codes.shape
-    if seq_len != sv_codes.shape[1]:
-        raise ValueError(f"Sequence length {seq_len} != model seq_len {sv_codes.shape[1]}.")
+    n_q = q_codes.shape[0]
+    if q_codes.shape[1] != seq_len:
+        raise ValueError(f"Sequence length {q_codes.shape[1]} != model seq_len {seq_len}.")
 
     is_dot = km.kernel.kind in ("linear", "poly", "sigmoid")
-    sv_oh_flat = np.ascontiguousarray(km.support_vectors)  # (n_sv, L * A)
-    p_idx = np.arange(seq_len)
+    p_idx = np.arange(seq_len)[None, :]
+    apply_link = space == "output" and km.output_link.kind != "identity"
+    q_oh_all = onehot_encode_sequence(q_codes, alphabet=alphabet, dtype=np.float64)
 
     # Uniform baseline path
     if reference is None or (isinstance(reference, str) and reference == "uniform"):
+        resolved = resolve_backend(backend, work_size=n_q * km.n_support * km.n_features)
+        xp, _ = get_xp_and_erfcx(resolved)
+        sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)
+        dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)
+
         u0_scalar = (
             float(seq_len) / float(a_size)
             if is_dot
             else 2.0 * float(seq_len) * float(a_size - 1) / float(a_size)
         )
-        u0 = np.full(km.n_support, u0_scalar, dtype=np.float64)
-        k0, _ = _kernel_g_and_deriv(km.kernel, u0)
-        f0 = km.dual_coef @ k0 + km.intercept  # (C,)
+        u0_xp = xp.full((1, km.n_support), u0_scalar, dtype=xp.float64)
+        k0_xp, _ = _kernel_g_and_deriv_xp(km.kernel, u0_xp, xp)
+        f0_host = to_host(k0_xp @ dc_xp.T)[0] + km.intercept  # (C,)
 
-        hyp_all = np.zeros((n_q, km.n_outputs, a_size, seq_len), dtype=np.float64)
-        for j in range(n_q):
-            matches = np.sum(sv_codes == q_codes[j : j + 1, :], axis=1).astype(np.float64)
-            u_x = matches if is_dot else 2.0 * (float(seq_len) - matches)
-            mult = _secant_multiplier(km.kernel, u_x, u0)  # (n_sv,)
-            # g_mat[C, L, A]: sum_{i: sv[i,p]=a} alpha[c,i] * mult[i]
-            g_mat = ((km.dual_coef * mult[None, :]) @ sv_oh_flat).reshape(km.n_outputs, seq_len, a_size)
-            g_mat = np.swapaxes(g_mat, 1, 2)  # (C, A, L)
-            g_mean = np.mean(g_mat, axis=1, keepdims=True)  # (C, 1, L)
-            # For dot: delta_h(b, a) = I[b==a] - 1/A => hyp[c, b, p] = g_mat[c, b, p] - mean_a g_mat
-            # For L2/L1: delta_h(b, a) = 2*(1/A - I[b==a]) => hyp[c, b, p] = -2 * (g_mat - mean_a g_mat)
-            hyp = (g_mat - g_mean) if is_dot else -2.0 * (g_mat - g_mean)
+        hyp_all = np.empty((n_q, km.n_outputs, a_size, seq_len), dtype=np.float64)
+        for start in range(0, n_q, batch_size):
+            end = min(start + batch_size, n_q)
+            b_n = end - start
+            q_oh_b = xp.asarray(q_oh_all[start:end], dtype=xp.float64)
+            matches = q_oh_b @ sv_xp.T  # (B, n_sv)
+            u_x = matches if is_dot else xp.maximum(2.0 * (float(seq_len) - matches), 0.0)
+            mult = _secant_multiplier_xp(km.kernel, u_x, u0_xp, xp)  # (B, n_sv)
 
-            if space == "output" and km.output_link.kind != "identity":
-                k_x, _ = _kernel_g_and_deriv(km.kernel, u_x)
-                f_x = km.dual_coef @ k_x + km.intercept
-                scale = km.output_link.rescale_multiplier(f_x, f0)
-                hyp = hyp * scale[:, None, None]
-            hyp_all[j] = hyp
+            if apply_link:
+                k_x, _ = _kernel_g_and_deriv_xp(km.kernel, u_x, xp)
+                f_x_host = to_host(k_x @ dc_xp.T) + km.intercept[None, :]  # (B, C)
+                scale_host = km.output_link.rescale_multiplier(f_x_host, f0_host[None, :])
+            else:
+                scale_host = None
+
+            for c in range(km.n_outputs):
+                g_mat = to_host((mult * dc_xp[c][None, :]) @ sv_xp).reshape(b_n, seq_len, a_size)
+                g_mat = np.swapaxes(g_mat, 1, 2)  # (B, A, L)
+                g_mean = np.mean(g_mat, axis=1, keepdims=True)
+                hyp_c = (g_mat - g_mean) if is_dot else -2.0 * (g_mat - g_mean)
+                if scale_host is not None:
+                    hyp_c = hyp_c * scale_host[:, c, None, None]
+                hyp_all[start:end, c] = hyp_c
     else:
         # Concrete reference sequences: normalize to uint8[N, K, L]
         if isinstance(reference, str) and reference == "dinuc_shuffle":
@@ -369,45 +415,61 @@ def explain_sequence(
                 else:
                     ref_codes_3d = np.broadcast_to(r_c[None, :, :], (n_q, r_c.shape[0], seq_len)).copy()
             else:
-                # Nested [N, K]
                 flat = [s for sub in ref_list for s in sub]  # type: ignore[union-attr]
                 k_per_q = len(ref_list[0])  # type: ignore[arg-type]
                 ref_codes_3d = encode_sequence(flat, alphabet=alphabet).reshape(n_q, k_per_q, seq_len)
 
         n_ref = ref_codes_3d.shape[1]
-        hyp_all = np.zeros((n_q, km.n_outputs, a_size, seq_len), dtype=np.float64)
-        for j in range(n_q):
-            m_x = np.sum(sv_codes == q_codes[j : j + 1, :], axis=1).astype(np.float64)
-            u_x = m_x if is_dot else 2.0 * (float(seq_len) - m_x)
-            k_x, _ = _kernel_g_and_deriv(km.kernel, u_x)
-            f_x = km.dual_coef @ k_x + km.intercept
+        n_pairs = n_q * n_ref
+        resolved = resolve_backend(backend, work_size=n_pairs * km.n_support * km.n_features)
+        xp, _ = get_xp_and_erfcx(resolved)
+        sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)
+        dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)
 
-            acc = np.zeros((km.n_outputs, a_size, seq_len), dtype=np.float64)
-            for k in range(n_ref):
-                r_row = ref_codes_3d[j, k]
-                m_r = np.sum(sv_codes == r_row[None, :], axis=1).astype(np.float64)
-                u_r = m_r if is_dot else 2.0 * (float(seq_len) - m_r)
-                mult = _secant_multiplier(km.kernel, u_x, u_r)
-                g_mat = ((km.dual_coef * mult[None, :]) @ sv_oh_flat).reshape(
-                    km.n_outputs, seq_len, a_size
-                )
-                g_mat = np.swapaxes(g_mat, 1, 2)  # (C, A, L)
-                g_ref = g_mat[:, r_row, p_idx][:, None, :]  # (C, 1, L)
-                # dot: delta_h = I[b==a] - I[r_p==a] => g_mat - g_ref
-                # L2/L1: delta_h = 2*(I[r_p==a] - I[b==a]) => -2*(g_mat - g_ref)
-                hyp_k = (g_mat - g_ref) if is_dot else -2.0 * (g_mat - g_ref)
-                if space == "output" and km.output_link.kind != "identity":
-                    k_r, _ = _kernel_g_and_deriv(km.kernel, u_r)
-                    f_r = km.dual_coef @ k_r + km.intercept
-                    scale = km.output_link.rescale_multiplier(f_x, f_r)
-                    hyp_k = hyp_k * scale[:, None, None]
-                acc += hyp_k
-            hyp_all[j] = acc / float(n_ref)
+        q_oh_flat = np.repeat(q_oh_all, n_ref, axis=0)
+        r_codes_flat = ref_codes_3d.reshape(n_pairs, seq_len)
+        r_oh_flat = onehot_encode_sequence(r_codes_flat, alphabet=alphabet, dtype=np.float64)
+
+        hyp_pairs = np.empty((n_pairs, km.n_outputs, a_size, seq_len), dtype=np.float64)
+        for start in range(0, n_pairs, batch_size):
+            end = min(start + batch_size, n_pairs)
+            b_n = end - start
+            qx_b = xp.asarray(q_oh_flat[start:end], dtype=xp.float64)
+            rx_b = xp.asarray(r_oh_flat[start:end], dtype=xp.float64)
+            rc_b = r_codes_flat[start:end]  # host uint8 (B, L)
+
+            m_x = qx_b @ sv_xp.T
+            m_r = rx_b @ sv_xp.T
+            u_x = m_x if is_dot else xp.maximum(2.0 * (float(seq_len) - m_x), 0.0)
+            u_r = m_r if is_dot else xp.maximum(2.0 * (float(seq_len) - m_r), 0.0)
+            mult = _secant_multiplier_xp(km.kernel, u_x, u_r, xp)
+
+            if apply_link:
+                k_x, _ = _kernel_g_and_deriv_xp(km.kernel, u_x, xp)
+                k_r, _ = _kernel_g_and_deriv_xp(km.kernel, u_r, xp)
+                fx_h = to_host(k_x @ dc_xp.T) + km.intercept[None, :]
+                fr_h = to_host(k_r @ dc_xp.T) + km.intercept[None, :]
+                scale_host = km.output_link.rescale_multiplier(fx_h, fr_h)
+            else:
+                scale_host = None
+
+            row_b = np.arange(b_n)[:, None]
+            for c in range(km.n_outputs):
+                g_mat = to_host((mult * dc_xp[c][None, :]) @ sv_xp).reshape(b_n, seq_len, a_size)
+                g_mat = np.swapaxes(g_mat, 1, 2)  # (B, A, L)
+                g_ref = g_mat[row_b, rc_b, p_idx][:, None, :]  # (B, 1, L)
+                hyp_c = (g_mat - g_ref) if is_dot else -2.0 * (g_mat - g_ref)
+                if scale_host is not None:
+                    hyp_c = hyp_c * scale_host[:, c, None, None]
+                hyp_pairs[start:end, c] = hyp_c
+
+        hyp_all = hyp_pairs.reshape(n_q, n_ref, km.n_outputs, a_size, seq_len).mean(axis=1)
 
     if mode == "importance":
         imp = np.zeros_like(hyp_all)
-        for j in range(n_q):
-            imp[j, :, q_codes[j], p_idx] = hyp_all[j, :, q_codes[j], p_idx]
+        row_q = np.arange(n_q)[:, None]
+        for c in range(km.n_outputs):
+            imp[row_q, c, q_codes, p_idx] = hyp_all[row_q, c, q_codes, p_idx]
         result = imp
     else:
         result = hyp_all

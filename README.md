@@ -12,6 +12,7 @@ Instead of noisy Monte Carlo sampling (`KernelSHAP`) or 100-step numerical Riema
   - **Laplacian ($L_1$):** Exact piecewise-linear interval integration along the path.
   - **Rational Quadratic & Matérn ($\nu \in \{0.5, 1.5, 2.5\}$):** Exact 1D scalar radial reduction (single `(n_sv, D)` matmul).
 - **Exact Single-Step DeepLIFT (`method="deeplift"`):** Closed-form distance-space secant attribution for all 7 kernel families.
+- **Batched CPU BLAS & optional CuPy GPU acceleration (`backend="auto" | "numpy" | "cupy"`):** Vectorized across queries and background references into chunked BLAS/cuBLAS GEMMs and `scipy`/`cupyx` `erfcx` calls.
 - **Drop-in `scikit-learn` & `HarpeSVR` adapters:** Automatically unwraps `Pipeline` scalers (`StandardScaler`, `MinMaxScaler`, `RobustScaler`), `TransformedTargetRegressor` (`log1p`/`expm1`, custom links), `SVC(probability=True)` Platt scaling, multi-class OvO / `OneVsRestClassifier`, multi-output `KernelRidge`, and `GaussianProcessRegressor` (`normalize_y=True`, `ConstantKernel`, `WhiteKernel`, ARD kernels).
 - **Sequence & Categorical Specialization (`explain_sequence`, `ism_sequence`, `dinuc_shuffle`):**
   - Exact single-pass *in silico* mutagenesis (`[N, A, L]`) for **all 7 kernel types** and **any alphabet** (DNA, RNA, 20-aa protein, general categoricals).
@@ -21,6 +22,7 @@ Instead of noisy Monte Carlo sampling (`KernelSHAP`) or 100-step numerical Riema
 
 ```bash
 pip install -e .
+pip install -e ".[gpu]"   # optional CuPy CUDA GPU acceleration
 pip install -e ".[dev]"   # includes scikit-learn, pytest, ruff
 ```
 

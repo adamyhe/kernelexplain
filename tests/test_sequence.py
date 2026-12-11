@@ -81,6 +81,33 @@ def test_sequence_ism_and_explain_all_kernels_dna(kernel: KernelSpec) -> None:
     )
     np.testing.assert_allclose(imp_shuf.sum(axis=(1, 2)), preds - ref_means, rtol=1e-10, atol=1e-10)
 
+    # 5. Exact CuPy GPU parity for ism_sequence and explain_sequence (uniform & dinuc_shuffle)
+    if ke.cupy_available():
+        np.testing.assert_allclose(
+            ke.ism_sequence(km, seqs, alphabet="ACGT", backend="cupy"), ism, rtol=1e-11, atol=1e-11
+        )
+        np.testing.assert_allclose(
+            ke.explain_sequence(km, seqs, alphabet="ACGT", mode="hypothetical", backend="cupy"),
+            hyp,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+        np.testing.assert_allclose(
+            ke.explain_sequence(
+                km,
+                seqs,
+                alphabet="ACGT",
+                mode="importance",
+                reference="dinuc_shuffle",
+                n_shuffles=6,
+                random_state=5,
+                backend="cupy",
+            ),
+            imp_shuf,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+
 
 def test_protein_20aa_sequence_explain_and_ism() -> None:
     aa = "ACDEFGHIKLMNPQRSTVWY"

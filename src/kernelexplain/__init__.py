@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from kernelexplain.adapters import from_harpe_svr, from_sklearn, to_kernel_model
+from kernelexplain.backend import BackendName, cupy_available
 from kernelexplain.ir import KernelKind, KernelModel, KernelSpec
 from kernelexplain.kernels import AttrSpace, ExplainMethod, explain
 from kernelexplain.links import AffineTransform, LinkKind, OutputLink
@@ -21,6 +22,7 @@ __version__ = "0.1.0"
 __all__ = [
     "AffineTransform",
     "AttrSpace",
+    "BackendName",
     "ExplainMethod",
     "KernelKind",
     "KernelModel",
@@ -29,6 +31,7 @@ __all__ = [
     "OutputLink",
     "SequenceMode",
     "__version__",
+    "cupy_available",
     "dinuc_shuffle",
     "encode_sequence",
     "explain",
