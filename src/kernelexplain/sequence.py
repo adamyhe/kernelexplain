@@ -12,7 +12,8 @@ from typing import Any, Literal
 import numpy as np
 
 from kernelexplain.adapters import to_kernel_model
-from kernelexplain.backend import BackendName, get_xp, resolve_backend, to_host
+from kernelexplain.backends import BackendName, get_xp, resolve_backend, to_host
+from kernelexplain.backends.numba import dinuc_shuffle_numba
 from kernelexplain.ir import KernelModel
 from kernelexplain.kernels import (
     AttrSpace,
@@ -20,7 +21,6 @@ from kernelexplain.kernels import (
     _kernel_g_and_deriv_xp,
     _secant_multiplier_xp,
 )
-from kernelexplain.numba_backend import dinuc_shuffle_numba
 
 SequenceMode = Literal["importance", "hypothetical"]
 

@@ -11,14 +11,14 @@ from typing import Any, Literal
 import numpy as np
 
 from kernelexplain.adapters import to_kernel_model
-from kernelexplain.backend import BackendName, ResolvedBackend, get_xp, resolve_backend, to_host
-from kernelexplain.ir import KernelModel, KernelSpec
-from kernelexplain.numba_backend import (
+from kernelexplain.backends import BackendName, ResolvedBackend, get_xp, resolve_backend, to_host
+from kernelexplain.backends.numba import (
     laplacian_deeplift_batch_numba,
     laplacian_ig_batch_numba,
     radial_gl_weights_numba,
     rbf_ig_weights_numba,
 )
+from kernelexplain.ir import KernelModel, KernelSpec
 
 ExplainMethod = Literal["ig", "deeplift"]
 AttrSpace = Literal["output", "linear"]
@@ -155,7 +155,7 @@ def _explain_batch_linear_xp(
             return xp.asarray(a_cpu), xp.asarray(fx_cpu), xp.asarray(fr_cpu)
 
         if resolved == "cupy":
-            from kernelexplain.cupy_backend import laplacian_deeplift_batch_cupy
+            from kernelexplain.backends.cupy import laplacian_deeplift_batch_cupy
 
             return laplacian_deeplift_batch_cupy(
                 spec.gamma, spec.scale, sv, dc, intercept, w_vec, z_x, z_r
@@ -214,7 +214,7 @@ def _explain_batch_linear_xp(
 
     if spec.kind == "rbf":
         if resolved == "cupy":
-            from kernelexplain.cupy_backend import rbf_ig_weights_cupy
+            from kernelexplain.backends.cupy import rbf_ig_weights_cupy
 
             w0, w1_dc = rbf_ig_weights_cupy(
                 spec.gamma, spec.scale, a_vec, b_mat, c_mat, k_r, k_x, dc
@@ -225,7 +225,7 @@ def _explain_batch_linear_xp(
             )
     else:
         if resolved == "cupy":
-            from kernelexplain.cupy_backend import radial_gl_weights_cupy
+            from kernelexplain.backends.cupy import radial_gl_weights_cupy
 
             w0, w1_dc = radial_gl_weights_cupy(
                 spec.kind,
