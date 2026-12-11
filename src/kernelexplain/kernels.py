@@ -374,7 +374,14 @@ def _explain_batch_linear_xp(
                 np.ascontiguousarray(z_r, dtype=np.float64),
             )
 
-        # Batched DeepLIFT for L1 on NumPy / CuPy
+        if resolved == "cupy":
+            from kernelexplain.cupy_backend import laplacian_deeplift_batch_cupy
+
+            return laplacian_deeplift_batch_cupy(
+                spec.gamma, spec.scale, sv, dc, intercept, w_vec, z_x, z_r
+            )
+
+        # Batched DeepLIFT for L1 on pure NumPy fallback
         dx = xp.abs(z_x[:, None, :] - sv[None, :, :])  # (B, n_sv, D)
         dr = xp.abs(z_r[:, None, :] - sv[None, :, :])
         if w_vec is not None:
@@ -439,6 +446,12 @@ def _explain_batch_linear_xp(
             w0, w1_dc = rbf_ig_weights_numba(
                 spec.gamma, spec.scale, a_vec, b_mat, c_mat, k_r, k_x, dc
             )
+        elif resolved == "cupy":
+            from kernelexplain.cupy_backend import rbf_ig_weights_cupy
+
+            w0, w1_dc = rbf_ig_weights_cupy(
+                spec.gamma, spec.scale, a_vec, b_mat, c_mat, k_r, k_x, dc
+            )
         else:
             raw_k_r = k_r / spec.scale if spec.scale != 1.0 else k_r
             raw_k_x = k_x / spec.scale if spec.scale != 1.0 else k_x
@@ -454,6 +467,22 @@ def _explain_batch_linear_xp(
             from kernelexplain.numba_backend import radial_gl_weights_numba
 
             w0, w1_dc = radial_gl_weights_numba(
+                spec.kind,
+                spec.scale,
+                spec.length_scale,
+                spec.alpha,
+                spec.nu,
+                a_vec,
+                b_mat,
+                c_mat,
+                dc,
+                gl_t,
+                gl_wt,
+            )
+        elif resolved == "cupy":
+            from kernelexplain.cupy_backend import radial_gl_weights_cupy
+
+            w0, w1_dc = radial_gl_weights_cupy(
                 spec.kind,
                 spec.scale,
                 spec.length_scale,
@@ -596,9 +625,9 @@ def explain(
     z_r_flat = km.transform_inputs(ref_3d.reshape(n_pairs, km.n_features))
     z_x_flat = np.repeat(z_x_all, n_ref, axis=0)
 
-    # Bound batch_size for 3D Laplacian DeepLIFT tensor (B, n_sv, D) on non-Numba backends
+    # Bound batch_size for 3D Laplacian DeepLIFT tensor (B, n_sv, D) on pure NumPy fallback
     eff_batch = batch_size
-    if km.kernel.kind == "laplacian" and method == "deeplift" and resolved != "numba":
+    if km.kernel.kind == "laplacian" and method == "deeplift" and resolved == "numpy":
         max_b = max(1, int(64_000_000 // max(1, km.n_support * km.n_features * 8)))
         eff_batch = min(eff_batch, max_b)
 

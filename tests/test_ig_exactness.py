@@ -198,3 +198,6 @@ def test_laplacian_ig_and_deeplift_ties_endpoints_and_ard_numba_parity() -> None
         np.testing.assert_allclose(p_nb_big, p_np, rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(p_nb_sm, p_np, rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(p_nb_big.sum(axis=2), diff_f, rtol=1e-11, atol=1e-11)
+        if ke.cupy_available():
+            p_cp = ke.explain(km, x, reference=r[:, None, :], method=m, backend="cupy", batch_size=18)
+            np.testing.assert_allclose(p_cp, p_np, rtol=1e-11, atol=1e-11)
