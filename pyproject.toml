@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kernelexplain"
-version = "0.1.0"
+version = "0.1.1"
 description = "Exact closed-form Integrated Gradients, DeepLIFT, Shapley, and single-pass ISM for kernel SVMs, SVRs, Kernel Ridge, Gaussian Processes, and ensembles."
 readme = "README.md"
 license = "MIT"
