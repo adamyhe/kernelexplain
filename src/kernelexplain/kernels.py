@@ -32,7 +32,7 @@ from kernelexplain.backends.numba import (
     radial_gl_weights_numba,
     rbf_ig_weights_numba,
 )
-from kernelexplain.ir import KernelModel, KernelSpec
+from kernelexplain.ir import KernelEnsemble, KernelModel, KernelSpec
 
 ExplainMethod = Literal["ig", "deeplift", "shapley"]
 AttrSpace = Literal["output", "linear", "output_rescale"]
@@ -973,7 +973,7 @@ def _explain_batch_ig_nonlinear_link_xp(
 def _normalize_references(
     reference: str | np.ndarray | None,
     x_arr: np.ndarray,
-    km: KernelModel,
+    km: KernelModel | KernelEnsemble,
 ) -> np.ndarray:
     """Normalize ``reference`` to raw-input array of shape ``(N, K, D)``."""
     n_q, n_feat = x_arr.shape
@@ -983,9 +983,20 @@ def _normalize_references(
         if reference == "zero":
             return np.zeros((n_q, 1, n_feat), dtype=np.float64)
         if reference == "mean":
-            sv_mean = np.mean(km.support_vectors, axis=0)
-            if km.input_transform is not None:
-                sv_mean = sv_mean * km.input_transform.scale + km.input_transform.shift
+            if isinstance(km, KernelEnsemble):
+                total_sv = 0
+                acc = np.zeros(n_feat, dtype=np.float64)
+                for m in km.models:
+                    m_mean = np.mean(m.support_vectors, axis=0, dtype=np.float64)
+                    if m.input_transform is not None:
+                        m_mean = m_mean * m.input_transform.scale + m.input_transform.shift
+                    acc += m_mean * m.n_support
+                    total_sv += m.n_support
+                sv_mean = acc / max(1, total_sv)
+            else:
+                sv_mean = np.mean(km.support_vectors, axis=0, dtype=np.float64)
+                if km.input_transform is not None:
+                    sv_mean = sv_mean * km.input_transform.scale + km.input_transform.shift
             return np.broadcast_to(sv_mean[None, None, :], (n_q, 1, n_feat)).copy()
         raise ValueError(
             f"Unknown string reference {reference!r}. Use 'zero', 'mean', or pass an array."
@@ -1056,9 +1067,30 @@ class KernelExplainer:
         # Skip mixed fp32 on CPU (x86 Numba/scalar loops get no benefit); use mixed fp32/fp64 on GPU
         self._use_f32 = self._resolved == "cupy" and req_dt == np.float32
         self._gemm_dt = self._xp.float32 if self._use_f32 else self._xp.float64
-        self._sv_chunk = _resolve_sv_chunk(sv_chunk, self._km.n_support, self._resolved)
         self._tf32 = bool(tf32)
         self._closed = False
+        self._members: tuple[KernelExplainer, ...] | None = None
+
+        if isinstance(self._km, KernelEnsemble):
+            self._members = tuple(
+                KernelExplainer(
+                    m,
+                    backend=self._resolved,
+                    dtype=dtype,
+                    sv_chunk=sv_chunk,
+                    tf32=self._tf32,
+                )
+                for m in self._km.models
+            )
+            self._sv_chunk = max(m.sv_chunk for m in self._members)
+            self._sv_xp = None
+            self._dc_xp = None
+            self._intercept_xp = None
+            self._w_xp = None
+            self._sv_w2_xp = None
+            return
+
+        self._sv_chunk = _resolve_sv_chunk(sv_chunk, self._km.n_support, self._resolved)
 
         # Upload support vectors and precompute row norms in chunks so GPU peak VRAM
         # never spikes with a full-size float64 SV copy or SV**2 temporary.
@@ -1100,7 +1132,7 @@ class KernelExplainer:
             self._sv_w2_xp = sv_w2
 
     @property
-    def model(self) -> KernelModel:
+    def model(self) -> KernelModel | KernelEnsemble:
         return self._km
 
     @property
@@ -1124,6 +1156,10 @@ class KernelExplainer:
         if self._closed:
             return
         self._closed = True
+        if self._members is not None:
+            for member in self._members:
+                member.close(free_pool=False)
+            self._members = None
         self._sv_xp = None
         self._dc_xp = None
         self._intercept_xp = None
@@ -1158,6 +1194,35 @@ class KernelExplainer:
             )
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}.")
+
+        if isinstance(self._km, KernelEnsemble):
+            assert self._members is not None
+            ens = self._km
+            x_raw = np.asarray(X, dtype=np.float64)
+            was_1d = x_raw.ndim == 1
+            if was_1d:
+                x_raw = x_raw[None, :]
+            if x_raw.ndim != 2 or x_raw.shape[1] != ens.n_features:
+                raise ValueError(
+                    f"Expected X with {ens.n_features} features, got shape {x_raw.shape}."
+                )
+            ref_3d = _normalize_references(reference, x_raw, ens)
+            acc = np.zeros((x_raw.shape[0], ens.n_outputs, ens.n_features), dtype=np.float64)
+            for member_exp, w in zip(self._members, ens.weights):
+                phi_m = member_exp.explain(
+                    x_raw,
+                    reference=ref_3d,
+                    method=method,
+                    space=space,
+                    batch_size=batch_size,
+                )
+                if phi_m.ndim == 2:
+                    phi_m = phi_m[:, None, :]
+                acc += float(w) * phi_m
+            if ens.squeeze_output and ens.n_outputs == 1:
+                acc = acc[:, 0, :]
+                return acc[0] if was_1d else acc
+            return acc[0] if was_1d else acc
 
         km = self._km
         if method == "shapley" and km.kernel.kind not in ("linear", "poly", "rbf", "laplacian"):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from kernelexplain.adapters import from_sklearn, to_kernel_model
 from kernelexplain.backends import BackendName, DTypeName, cupy_available
-from kernelexplain.ir import KernelKind, KernelModel, KernelSpec
+from kernelexplain.ir import KernelEnsemble, KernelKind, KernelModel, KernelSpec
 from kernelexplain.kernels import AttrSpace, ExplainMethod, KernelExplainer, explain
 from kernelexplain.links import AffineTransform, LinkKind, OutputLink
 from kernelexplain.sequence import (
@@ -25,6 +25,7 @@ __all__ = [
     "BackendName",
     "DTypeName",
     "ExplainMethod",
+    "KernelEnsemble",
     "KernelExplainer",
     "KernelKind",
     "KernelModel",
