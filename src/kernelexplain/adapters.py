@@ -1,4 +1,4 @@
-"""Adapters converting scikit-learn, cuML, and HarpeSVR estimators into KernelModel IR."""
+"""Adapters converting scikit-learn and cuML estimators into KernelModel IR."""
 
 from __future__ import annotations
 
@@ -10,13 +10,63 @@ from kernelexplain.ir import KernelModel, KernelSpec
 from kernelexplain.links import AffineTransform, OutputLink
 
 
-def _to_numpy_f64(arr: Any) -> np.ndarray:
-    """Safely convert NumPy, SciPy sparse, or CuPy/cuML arrays to contiguous float64."""
-    if hasattr(arr, "get") and callable(arr.get):
+def _unwrap_array(arr: Any) -> np.ndarray:
+    """Convert NumPy, CuPy, CumlArray, cuDF/pandas, or SciPy sparse arrays to a NumPy array."""
+    if hasattr(arr, "to_output") and callable(arr.to_output):
+        arr = arr.to_output("numpy")
+    elif hasattr(arr, "get") and callable(arr.get):
         arr = arr.get()
-    if hasattr(arr, "toarray") and callable(arr.toarray):
+    elif hasattr(arr, "to_numpy") and callable(arr.to_numpy):
+        arr = arr.to_numpy()
+    elif hasattr(arr, "toarray") and callable(arr.toarray):
         arr = arr.toarray()
-    return np.ascontiguousarray(np.asarray(arr, dtype=np.float64))
+    return np.asarray(arr)
+
+
+def _to_numpy_f64(arr: Any) -> np.ndarray:
+    """Safely convert NumPy, SciPy sparse, or CuPy/cuML/cuDF arrays to contiguous float64."""
+    return np.ascontiguousarray(_unwrap_array(arr), dtype=np.float64)
+
+
+def _to_numpy_sv(arr: Any) -> np.ndarray:
+    """Convert support vectors to contiguous float32 (if already float32) or float64."""
+    np_arr = _unwrap_array(arr)
+    dt = np.float32 if np_arr.dtype == np.float32 else np.float64
+    return np.ascontiguousarray(np_arr, dtype=dt)
+
+
+def _kernels_equal(a: KernelSpec, b: KernelSpec) -> bool:
+    if (
+        a.kind != b.kind
+        or a.gamma != b.gamma
+        or a.coef0 != b.coef0
+        or a.degree != b.degree
+        or a.length_scale != b.length_scale
+        or a.alpha != b.alpha
+        or a.nu != b.nu
+        or a.scale != b.scale
+    ):
+        return False
+    if a.feature_weights is None and b.feature_weights is None:
+        return True
+    if a.feature_weights is None or b.feature_weights is None:
+        return False
+    return bool(
+        a.feature_weights.shape == b.feature_weights.shape
+        and np.allclose(a.feature_weights, b.feature_weights, rtol=1e-12, atol=1e-12)
+    )
+
+
+def _affines_equal(a: AffineTransform | None, b: AffineTransform | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return bool(
+        a.shift.shape == b.shift.shape
+        and np.allclose(a.shift, b.shift, rtol=1e-12, atol=1e-12)
+        and np.allclose(a.scale, b.scale, rtol=1e-12, atol=1e-12)
+    )
 
 
 def _compose_affine(a: AffineTransform | None, b: AffineTransform) -> AffineTransform:
@@ -160,7 +210,18 @@ def _extract_gp_kernel(k: Any) -> tuple[KernelSpec, float]:
 
 def _extract_svm_kernel_spec(est: Any) -> KernelSpec:
     kind = str(est.kernel)
-    gamma = float(getattr(est, "_gamma", getattr(est, "gamma", 1.0)))
+    gamma_raw = getattr(est, "_gamma", None)
+    if gamma_raw is None:
+        gamma_raw = getattr(est, "_gamma_val", None)
+    if gamma_raw is None:
+        gamma_raw = getattr(est, "gamma", 1.0)
+    try:
+        gamma = float(gamma_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Could not resolve numeric gamma from estimator (gamma={gamma_raw!r}). "
+            "Ensure the estimator is fitted or construct a KernelModel directly."
+        ) from exc
     coef0 = float(getattr(est, "coef0", 0.0))
     degree = int(getattr(est, "degree", 3))
     if kind == "linear":
@@ -242,8 +303,16 @@ def from_sklearn(
         elif inv is not None:
             inner.output_link = OutputLink(kind="custom", func=inv)
         elif transformer is not None and type(transformer).__name__ == "StandardScaler":
-            y_scale = float(np.asarray(transformer.scale_).ravel()[0]) if transformer.scale_ is not None else 1.0
-            y_center = float(np.asarray(transformer.mean_).ravel()[0]) if transformer.mean_ is not None else 0.0
+            y_scale = (
+                _to_numpy_f64(transformer.scale_).ravel()
+                if transformer.scale_ is not None
+                else 1.0
+            )
+            y_center = (
+                _to_numpy_f64(transformer.mean_).ravel()
+                if transformer.mean_ is not None
+                else 0.0
+            )
             inner.output_link = OutputLink(kind="affine", y_scale=y_scale, y_center=y_center)
         elif transformer is not None and hasattr(transformer, "inverse_transform"):
             def _inv_fn(z: np.ndarray, _t=transformer) -> np.ndarray:
@@ -254,13 +323,59 @@ def from_sklearn(
             inner.output_link = OutputLink(kind="custom", func=_inv_fn)
         return inner
 
-    # Unwrap OneVsRestClassifier wrapping binary kernel classifiers (e.g. SVC)
+    # Unwrap OneVsRestClassifier wrapping binary kernel classifiers (e.g. SVC, CalibratedClassifierCV)
     if cls_name == "OneVsRestClassifier":
         sub_models = [from_sklearn(sub, output=output) for sub in estimator.estimators_]
         if not sub_models:
             raise ValueError("OneVsRestClassifier has no fitted estimators.")
         first = sub_models[0]
-        # Stack support vectors by concatenating each binary classifier's SVs into a block-diagonal dual_coef
+        for m in sub_models[1:]:
+            if not _kernels_equal(m.kernel, first.kernel):
+                raise ValueError("All OneVsRestClassifier estimators must share the same kernel.")
+            if not _affines_equal(m.input_transform, first.input_transform):
+                raise ValueError(
+                    "All OneVsRestClassifier estimators must share the same input_transform."
+                )
+
+        classes = getattr(estimator, "classes_", None)
+        out_names = tuple(str(c) for c in classes) if classes is not None else None
+        multilabel = bool(getattr(estimator, "multilabel_", False))
+
+        # Binary OneVsRestClassifier has a single fitted estimator:
+        # - decision_function returns 1D margin for positive class
+        # - predict_proba returns 2 columns [1 - p, p]
+        if len(sub_models) == 1:
+            if first.output_link.kind == "sigmoid":
+                a0 = float(first.output_link.platt_a)
+                b0 = float(first.output_link.platt_b)
+                return KernelModel(
+                    support_vectors=first.support_vectors,
+                    dual_coef=np.vstack([first.dual_coef[0], first.dual_coef[0]]),
+                    intercept=np.array([first.intercept[0], first.intercept[0]], dtype=np.float64),
+                    kernel=first.kernel,
+                    input_transform=first.input_transform,
+                    output_link=OutputLink(
+                        kind="sigmoid",
+                        platt_a=np.array([-a0, a0], dtype=np.float64),
+                        platt_b=np.array([-b0, b0], dtype=np.float64),
+                    ),
+                    feature_names=first.feature_names,
+                    output_names=out_names,
+                    squeeze_output=False,
+                )
+            return KernelModel(
+                support_vectors=first.support_vectors,
+                dual_coef=first.dual_coef,
+                intercept=first.intercept,
+                kernel=first.kernel,
+                input_transform=first.input_transform,
+                output_link=first.output_link,
+                feature_names=first.feature_names,
+                output_names=out_names,
+                squeeze_output=True,
+            )
+
+        # Multiclass / multilabel: stack SVs into block-diagonal dual_coef
         total_sv = sum(m.n_support for m in sub_models)
         n_classes = len(sub_models)
         sv_all = np.vstack([m.support_vectors for m in sub_models])
@@ -268,20 +383,34 @@ def from_sklearn(
         intercept_all = np.zeros((n_classes,), dtype=np.float64)
         offset = 0
         for c_idx, m in enumerate(sub_models):
-            if m.kernel != first.kernel:
-                raise ValueError("All OneVsRestClassifier estimators must share the same kernel.")
             dual_all[c_idx, offset : offset + m.n_support] = m.dual_coef[0]
             intercept_all[c_idx] = m.intercept[0]
             offset += m.n_support
-        classes = getattr(estimator, "classes_", None)
-        out_names = tuple(str(c) for c in classes) if classes is not None else None
+
+        link_kinds = {m.output_link.kind for m in sub_models}
+        if link_kinds == {"identity"}:
+            out_link = OutputLink(kind="identity")
+        elif link_kinds == {"sigmoid"}:
+            a_vec = np.array([float(m.output_link.platt_a) for m in sub_models], dtype=np.float64)
+            b_vec = np.array([float(m.output_link.platt_b) for m in sub_models], dtype=np.float64)
+            out_link = OutputLink(
+                kind="sigmoid" if multilabel else "ovr_sigmoid",
+                platt_a=a_vec,
+                platt_b=b_vec,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported or mismatched output links across OneVsRestClassifier estimators: "
+                f"{sorted(link_kinds)}."
+            )
+
         return KernelModel(
             support_vectors=sv_all,
             dual_coef=dual_all,
             intercept=intercept_all,
             kernel=first.kernel,
             input_transform=first.input_transform,
-            output_link=first.output_link,
+            output_link=out_link,
             feature_names=first.feature_names,
             output_names=out_names,
             squeeze_output=False,
@@ -292,7 +421,7 @@ def from_sklearn(
 
     # SVR / NuSVR (sklearn or cuML)
     if cls_name in ("SVR", "NuSVR"):
-        sv = _to_numpy_f64(estimator.support_vectors_)
+        sv = _to_numpy_sv(estimator.support_vectors_)
         dc = _to_numpy_f64(estimator.dual_coef_).reshape(1, -1)
         b = _to_numpy_f64(estimator.intercept_).ravel()
         return KernelModel(
@@ -304,11 +433,73 @@ def from_sklearn(
             squeeze_output=True,
         )
 
-    # SVC / NuSVC
+    # SVC / NuSVC (sklearn or cuML)
     if cls_name in ("SVC", "NuSVC"):
-        classes = getattr(estimator, "classes_", None)
+        # cuML SVC(probability=True) delegates calibration to an internal CalibratedClassifierCV
+        if (
+            output == "probability"
+            and getattr(estimator, "prob_svc", None) is not None
+            and not hasattr(estimator, "probA_")
+        ):
+            return from_sklearn(estimator.prob_svc, output=output)
+
+        classes_raw = getattr(estimator, "classes_", None)
+        classes = _unwrap_array(classes_raw).ravel() if classes_raw is not None else None
         n_classes = len(classes) if classes is not None else 2
-        sv = _to_numpy_f64(estimator.support_vectors_)
+
+        # cuML multiclass SVC delegates to an internal multiclass_svm wrapper
+        mc_svm = getattr(estimator, "multiclass_svm", None)
+        if n_classes > 2 and mc_svm is not None:
+            mc_inner = getattr(mc_svm, "multiclass_estimator", mc_svm)
+            if type(mc_inner).__name__ == "OneVsRestClassifier":
+                return from_sklearn(mc_inner, output=output)
+            sub_ests = getattr(mc_inner, "estimators_", None)
+            if sub_ests:
+                if output == "probability":
+                    raise ValueError(
+                        "Multi-class probability attribution on cuML SVC is not supported via "
+                        "native multiclass_svm; use output='margin' or OneVsRestClassifier."
+                    )
+                sub_models = [from_sklearn(sub, output="margin") for sub in sub_ests]
+                first = sub_models[0]
+                for m in sub_models[1:]:
+                    if not _kernels_equal(m.kernel, first.kernel):
+                        raise ValueError(
+                            "All multiclass SVC sub-estimators must share the same kernel."
+                        )
+                total_sv = sum(m.n_support for m in sub_models)
+                n_out = len(sub_models)
+                sv_all = np.vstack([m.support_vectors for m in sub_models])
+                dual_all = np.zeros((n_out, total_sv), dtype=np.float64)
+                intercept_all = np.zeros((n_out,), dtype=np.float64)
+                offset = 0
+                for idx, m in enumerate(sub_models):
+                    dual_all[idx, offset : offset + m.n_support] = m.dual_coef[0]
+                    intercept_all[idx] = m.intercept[0]
+                    offset += m.n_support
+                if n_out == n_classes:
+                    out_names = (
+                        tuple(str(c) for c in classes) if classes is not None else None
+                    )
+                else:
+                    out_names = tuple(
+                        f"{classes[i] if classes is not None else i}_vs_"
+                        f"{classes[j] if classes is not None else j}"
+                        for i in range(n_classes)
+                        for j in range(i + 1, n_classes)
+                    )
+                return KernelModel(
+                    support_vectors=sv_all,
+                    dual_coef=dual_all,
+                    intercept=intercept_all,
+                    kernel=first.kernel,
+                    input_transform=first.input_transform,
+                    feature_names=feature_names,
+                    output_names=out_names,
+                    squeeze_output=False,
+                )
+
+        sv = _to_numpy_sv(estimator.support_vectors_)
         b = _to_numpy_f64(estimator.intercept_).ravel()
         kernel = _extract_svm_kernel_spec(estimator)
 
@@ -319,6 +510,12 @@ def from_sklearn(
                 if not getattr(estimator, "probability", False):
                     raise ValueError(
                         "output='probability' requires SVC/NuSVC fitted with probability=True."
+                    )
+                if not (hasattr(estimator, "probA_") and hasattr(estimator, "probB_")):
+                    raise ValueError(
+                        "Estimator does not expose Platt scaling parameters (probA_, probB_). "
+                        "Use CalibratedClassifierCV(..., method='sigmoid', ensemble=False) or "
+                        "output='margin'."
                     )
                 # LIBSVM / sklearn Platt scaling: P(y=1|f) = 1 / (1 + exp(probA * f - probB))
                 prob_a = float(_to_numpy_f64(estimator.probA_).ravel()[0])
@@ -340,7 +537,7 @@ def from_sklearn(
                 "Multi-class probability attribution is supported via OneVsRestClassifier(SVC(probability=True)); "
                 "for native multi-class OvO SVC, use output='margin'."
             )
-        n_sv_per_cls = np.asarray(estimator.n_support_, dtype=np.int64)
+        n_sv_per_cls = np.asarray(_unwrap_array(estimator.n_support_), dtype=np.int64)
         starts = np.concatenate([[0], np.cumsum(n_sv_per_cls)])
         dc_raw = _to_numpy_f64(estimator.dual_coef_)  # shape (n_classes - 1, n_sv)
         n_pairs = n_classes * (n_classes - 1) // 2
@@ -371,7 +568,7 @@ def from_sklearn(
 
     # KernelRidge
     if cls_name == "KernelRidge":
-        sv = _to_numpy_f64(estimator.X_fit_)
+        sv = _to_numpy_sv(estimator.X_fit_)
         dc_raw = _to_numpy_f64(estimator.dual_coef_)
         squeeze = dc_raw.ndim == 1
         dc = dc_raw[None, :] if squeeze else dc_raw.T
@@ -402,7 +599,7 @@ def from_sklearn(
 
     # GaussianProcessRegressor
     if cls_name == "GaussianProcessRegressor":
-        sv = _to_numpy_f64(estimator.X_train_)
+        sv = _to_numpy_sv(estimator.X_train_)
         alpha_raw = _to_numpy_f64(estimator.alpha_)
         squeeze = alpha_raw.ndim == 1 or alpha_raw.shape[1] == 1
         dc = alpha_raw.reshape(1, -1) if squeeze else alpha_raw.T
@@ -430,40 +627,12 @@ def from_sklearn(
     raise TypeError(f"Unsupported estimator type for from_sklearn(): {cls_name!r}")
 
 
-def from_harpe_svr(model: Any) -> KernelModel:
-    """Convert a ``harpe_svr.HarpeSVR`` model into a :class:`KernelModel`."""
-    from harpe_svr.encoding import encode_features
-
-    sv = encode_features(model.sv_codes, encoding=model.encoding, dtype=np.float64)
-    dc = np.ascontiguousarray(model.dual_coef, dtype=np.float64).reshape(1, -1)
-    b = np.array([float(model.intercept)], dtype=np.float64)
-    y_scale = float(getattr(model, "y_scale", 1.0))
-    y_center = float(getattr(model, "y_center", 0.0))
-    t_trans = str(getattr(model, "target_transform", "none"))
-    if t_trans == "log1p":
-        link = OutputLink(kind="expm1", y_scale=y_scale, y_center=y_center)
-    elif y_scale != 1.0 or y_center != 0.0:
-        link = OutputLink(kind="affine", y_scale=y_scale, y_center=y_center)
-    else:
-        link = OutputLink(kind="identity")
-    return KernelModel(
-        support_vectors=sv,
-        dual_coef=dc,
-        intercept=b,
-        kernel=KernelSpec(kind="rbf", gamma=float(model.gamma)),
-        output_link=link,
-        squeeze_output=True,
-    )
-
-
 def to_kernel_model(
     model: Any,
     *,
     output: Literal["auto", "margin", "probability"] = "auto",
 ) -> KernelModel:
-    """Coerce a :class:`KernelModel`, scikit-learn/cuML estimator, or ``HarpeSVR`` into a :class:`KernelModel`."""
+    """Coerce a :class:`KernelModel` or scikit-learn/cuML estimator into a :class:`KernelModel`."""
     if isinstance(model, KernelModel):
         return model
-    if type(model).__name__ == "HarpeSVR" and hasattr(model, "sv_codes"):
-        return from_harpe_svr(model)
     return from_sklearn(model, output=output)

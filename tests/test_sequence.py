@@ -1,4 +1,4 @@
-"""Tests for sequence attribution (DNA & protein), dinuc_shuffle, ISM, and HarpeSVR parity."""
+"""Tests for sequence attribution (DNA & protein), dinuc_shuffle, and single-pass ISM."""
 
 from __future__ import annotations
 
@@ -87,10 +87,24 @@ def test_sequence_ism_and_explain_all_kernels_dna(kernel: KernelSpec) -> None:
             ke.ism_sequence(km, seqs, alphabet="ACGT", backend="cupy"), ism, rtol=1e-11, atol=1e-11
         )
         np.testing.assert_allclose(
+            ke.ism_sequence(km, seqs, alphabet="ACGT", backend="cupy", dtype="float32"),
+            ism,
+            rtol=1e-4,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
             ke.explain_sequence(km, seqs, alphabet="ACGT", mode="hypothetical", backend="cupy"),
             hyp,
             rtol=1e-11,
             atol=1e-11,
+        )
+        np.testing.assert_allclose(
+            ke.explain_sequence(
+                km, seqs, alphabet="ACGT", mode="hypothetical", backend="cupy", dtype="float32"
+            ),
+            hyp,
+            rtol=1e-4,
+            atol=1e-5,
         )
         np.testing.assert_allclose(
             ke.explain_sequence(
@@ -106,6 +120,22 @@ def test_sequence_ism_and_explain_all_kernels_dna(kernel: KernelSpec) -> None:
             imp_shuf,
             rtol=1e-11,
             atol=1e-11,
+        )
+        np.testing.assert_allclose(
+            ke.explain_sequence(
+                km,
+                seqs,
+                alphabet="ACGT",
+                mode="importance",
+                reference="dinuc_shuffle",
+                n_shuffles=6,
+                random_state=5,
+                backend="cupy",
+                dtype="float32",
+            ),
+            imp_shuf,
+            rtol=1e-4,
+            atol=1e-5,
         )
 
 
@@ -156,36 +186,3 @@ def test_dinuc_shuffle_invariants_and_reproducibility(alphabet: str, seq: str) -
         assert s[-1] == seq[-1]
         assert Counter(s[i : i + 2] for i in range(len(s) - 1)) == ref_dinucs
     assert len(set(shuf1)) > 1
-
-
-def test_parity_with_harpe_svr_when_installed() -> None:
-    harpe_svr = pytest.importorskip("harpe_svr")
-    rng = np.random.default_rng(99)
-    model = harpe_svr.HarpeSVR(
-        sv_codes=rng.integers(0, 4, size=(50, 10), dtype=np.uint8),
-        dual_coef=rng.normal(0.0, 0.5, size=50),
-        intercept=0.2,
-        gamma=0.1,
-        encoding="onehot",
-        seq_length=10,
-        target_transform="log1p",
-    )
-    seqs = ["TTATATAAGG", "CCTCAGTCGC"]
-    np.testing.assert_allclose(
-        ke.explain_sequence(model, seqs, mode="importance"),
-        model.explain(seqs, mode="importance"),
-        rtol=1e-11,
-        atol=1e-11,
-    )
-    np.testing.assert_allclose(
-        ke.explain_sequence(model, seqs, mode="hypothetical"),
-        model.explain(seqs, mode="hypothetical"),
-        rtol=1e-11,
-        atol=1e-11,
-    )
-    np.testing.assert_allclose(
-        ke.ism_sequence(model, seqs),
-        model.ism(seqs),
-        rtol=1e-11,
-        atol=1e-11,
-    )

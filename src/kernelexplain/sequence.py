@@ -12,7 +12,14 @@ from typing import Any, Literal
 import numpy as np
 
 from kernelexplain.adapters import to_kernel_model
-from kernelexplain.backends import BackendName, get_xp, resolve_backend, to_host
+from kernelexplain.backends import (
+    BackendName,
+    DTypeName,
+    get_xp,
+    resolve_backend,
+    resolve_dtype,
+    to_host,
+)
 from kernelexplain.backends.numba import dinuc_shuffle_numba
 from kernelexplain.ir import KernelModel
 from kernelexplain.kernels import (
@@ -163,6 +170,7 @@ def ism_sequence(
     space: AttrSpace = "output",
     output: Literal["auto", "margin", "probability"] = "auto",
     backend: BackendName = "auto",
+    dtype: DTypeName | np.dtype | type = "auto",
     batch_size: int = 512,
 ) -> np.ndarray:
     """Exact single-pass *in silico* mutagenesis ``[N, A, L]`` for any one-hot kernel machine.
@@ -187,15 +195,19 @@ def ism_sequence(
 
     resolved = resolve_backend(backend, work_size=n_q * km.n_support * km.n_features)
     xp = get_xp(resolved)
+    req_dt = resolve_dtype(dtype, km.sv_dtype)
+    use_f32 = resolved == "cupy" and req_dt == np.float32
+    gemm_dt = xp.float32 if use_f32 else xp.float64
+    oh_host_dt = np.float32 if use_f32 else np.float64
 
     is_dot = km.kernel.kind in ("linear", "poly", "sigmoid")
     delta_loss = -1.0 if is_dot else 2.0
     delta_gain = 1.0 if is_dot else -2.0
 
-    sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)  # (n_sv, L * A)
+    sv_xp = xp.asarray(km.support_vectors, dtype=gemm_dt)  # (n_sv, L * A)
     dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)  # (C, n_sv)
     intercept_host = km.intercept
-    q_oh_all = onehot_encode_sequence(q_codes, alphabet=alphabet, dtype=np.float64)
+    q_oh_all = onehot_encode_sequence(q_codes, alphabet=alphabet, dtype=oh_host_dt)
 
     deltas = np.zeros((n_q, km.n_outputs, a_size, seq_len), dtype=np.float64)
     p_idx = np.arange(seq_len)[None, :]
@@ -204,11 +216,12 @@ def ism_sequence(
     for start in range(0, n_q, batch_size):
         end = min(start + batch_size, n_q)
         b_n = end - start
-        q_oh_b = xp.asarray(q_oh_all[start:end], dtype=xp.float64)  # (B, L * A)
+        q_oh_b = xp.asarray(q_oh_all[start:end], dtype=gemm_dt)  # (B, L * A)
         q_c_b = q_codes[start:end]  # host uint8 (B, L)
 
-        # Exact per-sequence match counts via 1 GEMM!
-        matches = q_oh_b @ sv_xp.T  # (B, n_sv)
+        # Exact per-sequence match counts via 1 GEMM (exact even in float32 for 0/1 one-hot!)
+        matches_raw = q_oh_b @ sv_xp.T  # (B, n_sv)
+        matches = matches_raw.astype(xp.float64) if use_f32 else matches_raw
         u = matches if is_dot else xp.maximum(2.0 * (float(seq_len) - matches), 0.0)
         u_loss = u + delta_loss if is_dot else xp.maximum(u + delta_loss, 0.0)
         u_gain = u + delta_gain if is_dot else xp.maximum(u + delta_gain, 0.0)
@@ -217,15 +230,17 @@ def ism_sequence(
         k_loss, _ = _kernel_g_and_deriv_xp(km.kernel, u_loss, xp)
         k_gain, _ = _kernel_g_and_deriv_xp(km.kernel, u_gain, xp)
 
-        dk_loss = k_loss - k_ref  # (B, n_sv)
-        dk_gain = k_gain - k_ref  # (B, n_sv)
+        dk_loss = k_loss - k_ref  # (B, n_sv) float64
+        dk_gain = k_gain - k_ref  # (B, n_sv) float64
         f_ref_host = to_host(k_ref @ dc_xp.T) + intercept_host[None, :] if apply_link else None
 
         row_b = np.arange(b_n)[:, None]
         for c in range(km.n_outputs):
             dc_c = dc_xp[c][None, :]
-            m_loss = to_host((dk_loss * dc_c) @ sv_xp).reshape(b_n, seq_len, a_size)
-            m_gain = to_host((dk_gain * dc_c) @ sv_xp).reshape(b_n, seq_len, a_size)
+            wl = (dk_loss * dc_c).astype(gemm_dt) if use_f32 else (dk_loss * dc_c)
+            wg = (dk_gain * dc_c).astype(gemm_dt) if use_f32 else (dk_gain * dc_c)
+            m_loss = to_host(wl @ sv_xp).astype(np.float64, copy=False).reshape(b_n, seq_len, a_size)
+            m_gain = to_host(wg @ sv_xp).astype(np.float64, copy=False).reshape(b_n, seq_len, a_size)
 
             ref_loss = m_loss[row_b, p_idx, q_c_b]  # (B, L)
             delta_lin = ref_loss[:, None, :] + np.swapaxes(m_gain, 1, 2)  # (B, A, L)
@@ -260,9 +275,10 @@ def explain_sequence(
     space: AttrSpace = "output",
     output: Literal["auto", "margin", "probability"] = "auto",
     backend: BackendName = "auto",
+    dtype: DTypeName | np.dtype | type = "auto",
     batch_size: int = 512,
 ) -> np.ndarray:
-    """Exact single-pass DeepLIFT / GkmExplain sequence attribution ``[N, A, L]`` for any alphabet.
+    """Exact single-pass DeepLIFT sequence attribution ``[N, A, L]`` for any alphabet.
 
     Uses batched BLAS GEMMs across queries/references (NumPy CPU or CuPy CUDA GPU).
     Supports ``reference="uniform"`` (analytical uniform expectation, exact zero-mean
@@ -293,13 +309,18 @@ def explain_sequence(
     is_dot = km.kernel.kind in ("linear", "poly", "sigmoid")
     p_idx = np.arange(seq_len)[None, :]
     apply_link = space == "output" and km.output_link.kind != "identity"
-    q_oh_all = onehot_encode_sequence(q_codes, alphabet=alphabet, dtype=np.float64)
+    req_dt = resolve_dtype(dtype, km.sv_dtype)
 
     # Uniform baseline path
     if reference is None or (isinstance(reference, str) and reference == "uniform"):
         resolved = resolve_backend(backend, work_size=n_q * km.n_support * km.n_features)
         xp = get_xp(resolved)
-        sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)
+        use_f32 = resolved == "cupy" and req_dt == np.float32
+        gemm_dt = xp.float32 if use_f32 else xp.float64
+        q_oh_all = onehot_encode_sequence(
+            q_codes, alphabet=alphabet, dtype=np.float32 if use_f32 else np.float64
+        )
+        sv_xp = xp.asarray(km.support_vectors, dtype=gemm_dt)
         dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)
 
         u0_scalar = (
@@ -315,10 +336,11 @@ def explain_sequence(
         for start in range(0, n_q, batch_size):
             end = min(start + batch_size, n_q)
             b_n = end - start
-            q_oh_b = xp.asarray(q_oh_all[start:end], dtype=xp.float64)
-            matches = q_oh_b @ sv_xp.T  # (B, n_sv)
+            q_oh_b = xp.asarray(q_oh_all[start:end], dtype=gemm_dt)
+            matches_raw = q_oh_b @ sv_xp.T  # (B, n_sv)
+            matches = matches_raw.astype(xp.float64) if use_f32 else matches_raw
             u_x = matches if is_dot else xp.maximum(2.0 * (float(seq_len) - matches), 0.0)
-            mult = _secant_multiplier_xp(km.kernel, u_x, u0_xp, xp)  # (B, n_sv)
+            mult = _secant_multiplier_xp(km.kernel, u_x, u0_xp, xp)  # (B, n_sv) float64
 
             if apply_link:
                 k_x, _ = _kernel_g_and_deriv_xp(km.kernel, u_x, xp)
@@ -328,7 +350,13 @@ def explain_sequence(
                 scale_host = None
 
             for c in range(km.n_outputs):
-                g_mat = to_host((mult * dc_xp[c][None, :]) @ sv_xp).reshape(b_n, seq_len, a_size)
+                m_dc = mult * dc_xp[c][None, :]
+                m_g = m_dc.astype(gemm_dt) if use_f32 else m_dc
+                g_mat = (
+                    to_host(m_g @ sv_xp)
+                    .astype(np.float64, copy=False)
+                    .reshape(b_n, seq_len, a_size)
+                )
                 g_mat = np.swapaxes(g_mat, 1, 2)  # (B, A, L)
                 g_mean = np.mean(g_mat, axis=1, keepdims=True)
                 hyp_c = (g_mat - g_mean) if is_dot else -2.0 * (g_mat - g_mean)
@@ -364,23 +392,29 @@ def explain_sequence(
         n_pairs = n_q * n_ref
         resolved = resolve_backend(backend, work_size=n_pairs * km.n_support * km.n_features)
         xp = get_xp(resolved)
-        sv_xp = xp.asarray(km.support_vectors, dtype=xp.float64)
+        use_f32 = resolved == "cupy" and req_dt == np.float32
+        gemm_dt = xp.float32 if use_f32 else xp.float64
+        oh_dt = np.float32 if use_f32 else np.float64
+        q_oh_all = onehot_encode_sequence(q_codes, alphabet=alphabet, dtype=oh_dt)
+        sv_xp = xp.asarray(km.support_vectors, dtype=gemm_dt)
         dc_xp = xp.asarray(km.dual_coef, dtype=xp.float64)
 
         q_oh_flat = np.repeat(q_oh_all, n_ref, axis=0)
         r_codes_flat = ref_codes_3d.reshape(n_pairs, seq_len)
-        r_oh_flat = onehot_encode_sequence(r_codes_flat, alphabet=alphabet, dtype=np.float64)
+        r_oh_flat = onehot_encode_sequence(r_codes_flat, alphabet=alphabet, dtype=oh_dt)
 
         hyp_pairs = np.empty((n_pairs, km.n_outputs, a_size, seq_len), dtype=np.float64)
         for start in range(0, n_pairs, batch_size):
             end = min(start + batch_size, n_pairs)
             b_n = end - start
-            qx_b = xp.asarray(q_oh_flat[start:end], dtype=xp.float64)
-            rx_b = xp.asarray(r_oh_flat[start:end], dtype=xp.float64)
+            qx_b = xp.asarray(q_oh_flat[start:end], dtype=gemm_dt)
+            rx_b = xp.asarray(r_oh_flat[start:end], dtype=gemm_dt)
             rc_b = r_codes_flat[start:end]  # host uint8 (B, L)
 
-            m_x = qx_b @ sv_xp.T
-            m_r = rx_b @ sv_xp.T
+            m_x_raw = qx_b @ sv_xp.T
+            m_r_raw = rx_b @ sv_xp.T
+            m_x = m_x_raw.astype(xp.float64) if use_f32 else m_x_raw
+            m_r = m_r_raw.astype(xp.float64) if use_f32 else m_r_raw
             u_x = m_x if is_dot else xp.maximum(2.0 * (float(seq_len) - m_x), 0.0)
             u_r = m_r if is_dot else xp.maximum(2.0 * (float(seq_len) - m_r), 0.0)
             mult = _secant_multiplier_xp(km.kernel, u_x, u_r, xp)
@@ -396,7 +430,13 @@ def explain_sequence(
 
             row_b = np.arange(b_n)[:, None]
             for c in range(km.n_outputs):
-                g_mat = to_host((mult * dc_xp[c][None, :]) @ sv_xp).reshape(b_n, seq_len, a_size)
+                m_dc = mult * dc_xp[c][None, :]
+                m_g = m_dc.astype(gemm_dt) if use_f32 else m_dc
+                g_mat = (
+                    to_host(m_g @ sv_xp)
+                    .astype(np.float64, copy=False)
+                    .reshape(b_n, seq_len, a_size)
+                )
                 g_mat = np.swapaxes(g_mat, 1, 2)  # (B, A, L)
                 g_ref = g_mat[row_b, rc_b, p_idx][:, None, :]  # (B, 1, L)
                 hyp_c = (g_mat - g_ref) if is_dot else -2.0 * (g_mat - g_ref)

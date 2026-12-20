@@ -11,6 +11,7 @@ import numpy as np
 
 BackendName = Literal["auto", "cpu", "cupy"]
 ResolvedBackend = Literal["cpu", "cupy"]
+DTypeName = Literal["auto", "float64", "float32"]
 
 if "CUPY_CACHE_DIR" not in os.environ:
     _default_cupy_dir = Path.home() / ".cupy"
@@ -54,6 +55,25 @@ def resolve_backend(backend: BackendName, work_size: int = 0) -> ResolvedBackend
             return "cupy"
         return "cpu"
     raise ValueError(f"Unknown backend: {backend!r}. Expected 'auto', 'cpu', or 'cupy'.")
+
+
+def resolve_dtype(
+    dtype: DTypeName | np.dtype | type,
+    sv_dtype: np.dtype,
+) -> np.dtype:
+    """Resolve ``"auto" | "float64" | "float32"`` (or numpy float type) to ``np.dtype``."""
+    if isinstance(dtype, str):
+        if dtype == "auto":
+            return np.dtype(np.float32) if sv_dtype == np.float32 else np.dtype(np.float64)
+        if dtype == "float64":
+            return np.dtype(np.float64)
+        if dtype == "float32":
+            return np.dtype(np.float32)
+        raise ValueError(f"Unknown dtype: {dtype!r}. Expected 'auto', 'float64', or 'float32'.")
+    dt = np.dtype(dtype)
+    if dt not in (np.dtype(np.float32), np.dtype(np.float64)):
+        raise ValueError(f"Unsupported dtype: {dt}. Expected float32 or float64.")
+    return dt
 
 
 def get_xp(resolved: ResolvedBackend) -> Any:

@@ -144,13 +144,13 @@ def _rbf_ig_weights_batch_parallel(
     """Parallel-over-batch fused RBF IG weights returning ``(w0[B, n_sv], w1_dc[B, C])``."""
     n_b, n_sv = b_mat.shape
     n_out = dc.shape[0]
-    w0 = np.empty((n_b, n_sv), dtype=np.float64)
+    w0 = np.empty((n_b, n_sv), dtype=b_mat.dtype)
     w1_dc = np.zeros((n_b, n_out), dtype=np.float64)
     coef = -2.0 * gamma * scale
     inv_scale = 1.0 / scale
 
     for b in prange(n_b):
-        a_b = a_vec[b]
+        a_b = float(a_vec[b])
         if a_b <= 1e-24:
             for j in range(n_sv):
                 w0[b, j] = 0.0
@@ -185,10 +185,10 @@ def _rbf_ig_weights_batch_parallel(
                     inv_2ga,
                     pref,
                     is_small,
-                    b_mat[b, j],
-                    c_mat[b, j],
-                    k_r[b, j],
-                    k_x[b, j],
+                    float(b_mat[b, j]),
+                    float(c_mat[b, j]),
+                    float(k_r[b, j]),
+                    float(k_x[b, j]),
                 )
                 w0[b, j] = w0_ij
                 acc += w1_ij * dc[0, j]
@@ -207,10 +207,10 @@ def _rbf_ig_weights_batch_parallel(
                     inv_2ga,
                     pref,
                     is_small,
-                    b_mat[b, j],
-                    c_mat[b, j],
-                    k_r[b, j],
-                    k_x[b, j],
+                    float(b_mat[b, j]),
+                    float(c_mat[b, j]),
+                    float(k_r[b, j]),
+                    float(k_x[b, j]),
                 )
                 w0[b, j] = w0_ij
                 for c in range(n_out):
@@ -230,13 +230,13 @@ def _rbf_ig_weights_sv_parallel(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Parallel-over-SVs fused RBF IG weights for small batch sizes ``(B < 16)``."""
     n_b, n_sv = b_mat.shape
-    w0 = np.empty((n_b, n_sv), dtype=np.float64)
+    w0 = np.empty((n_b, n_sv), dtype=b_mat.dtype)
     w1 = np.empty((n_b, n_sv), dtype=np.float64)
     coef = -2.0 * gamma * scale
     inv_scale = 1.0 / scale
 
     for b in range(n_b):
-        a_b = a_vec[b]
+        a_b = float(a_vec[b])
         if a_b <= 1e-24:
             for j in prange(n_sv):
                 w0[b, j] = 0.0
@@ -270,10 +270,10 @@ def _rbf_ig_weights_sv_parallel(
                 inv_2ga,
                 pref,
                 is_small,
-                b_mat[b, j],
-                c_mat[b, j],
-                k_r[b, j],
-                k_x[b, j],
+                float(b_mat[b, j]),
+                float(c_mat[b, j]),
+                float(k_r[b, j]),
+                float(k_x[b, j]),
             )
             w0[b, j] = w0_ij
             w1[b, j] = w1_ij
@@ -326,6 +326,161 @@ def _radial_deriv_scalar(
     return -scale * (5.0 / (6.0 * ell2)) * (1.0 + s5) * math.exp(-s5)
 
 
+@njit(inline="always")
+def _radial_pair_weights(
+    kind_id: int,
+    scale: float,
+    length_scale: float,
+    alpha: float,
+    nu_id: int,
+    a_b: float,
+    b_ij: float,
+    c_ij: float,
+    kr_s: float,
+    kx_s: float,
+    gl_t: np.ndarray,
+    gl_wt: np.ndarray,
+) -> tuple[float, float]:
+    """Compute accurate 1D radial IG weights ``(w0, w1)`` for RQ (0) and Matérn (1).
+
+    Uses exact analytic variable substitutions (tangent for RQ, hyperbolic sinh for
+    Matérn) to remove cusps, singularities (Matérn nu=0.5), and narrow stiff peaks,
+    combined with the Fundamental Theorem of Calculus ``w1 = (k_x - k_r)/a + t* w0``
+    so completeness holds to machine precision.
+    """
+    n_gl = gl_t.shape[0]
+    ell2 = length_scale * length_scale
+
+    # Tiny chord length away from any SV cusp: direct GL avoids (k_x - k_r)/a cancellation
+    if a_b < 1e-7 * ell2 and c_ij > 1e-10 * ell2:
+        acc0 = 0.0
+        acc1 = 0.0
+        for q in range(n_gl):
+            t = gl_t[q]
+            wt = gl_wt[q]
+            u = max(a_b * t * t + b_ij * t + c_ij, 0.0)
+            gp = _radial_deriv_scalar(kind_id, scale, length_scale, alpha, nu_id, u)
+            tw = 2.0 * wt * gp
+            acc0 += tw
+            acc1 += tw * t
+        return acc0, acc1
+
+    t_star = -b_ij / (2.0 * a_b)
+    kappa = max(c_ij - (b_ij * b_ij) / (4.0 * a_b), 0.0)
+    dk = kx_s - kr_s
+
+    # Chord passes directly through SV (v_perp == 0): exact closed form!
+    tol_k = 1e-28 * max(a_b, max(ell2, c_ij))
+    if kappa <= tol_k:
+        if kind_id == 1 and nu_id == 0 and c_ij <= tol_k:
+            dk = scale * math.expm1(-math.sqrt(a_b) / length_scale)
+        return 0.0, dk / a_b
+
+    if kind_id == 0:
+        # Rational Quadratic: u(t) = a(t - t*)^2 + kappa, substitute t - t* = s * tan(theta)
+        drq = 2.0 * alpha * ell2
+        s = math.sqrt((kappa + drq) / a_b)
+        th0 = math.atan(-t_star / s)
+        th1 = math.atan((1.0 - t_star) / s)
+        if th0 <= 0.0 and 0.0 <= th1:
+            th_peak = 0.0
+        elif th0 > 0.0:
+            th_peak = th0
+        else:
+            th_peak = th1
+        cos_cut = math.cos(th_peak) * math.exp(-22.5 / alpha)
+        if cos_cut < 1.0:
+            th_max = math.acos(max(cos_cut, 0.0))
+            lo = max(th0, -th_max)
+            hi = min(th1, th_max)
+        else:
+            lo = th0
+            hi = th1
+        if hi <= lo:
+            w0 = 0.0
+        else:
+            pref = -2.0 * scale * (alpha / drq) * ((1.0 + kappa / drq) ** (-alpha - 1.0)) * s
+            two_a = 2.0 * alpha
+            acc = 0.0
+            if lo < 0.0 and hi > 0.0:
+                span1 = -lo
+                for q in range(n_gl):
+                    th = lo + span1 * gl_t[q]
+                    acc += span1 * gl_wt[q] * (math.cos(th) ** two_a)
+                span2 = hi
+                for q in range(n_gl):
+                    th = span2 * gl_t[q]
+                    acc += span2 * gl_wt[q] * (math.cos(th) ** two_a)
+            else:
+                span = hi - lo
+                for q in range(n_gl):
+                    th = lo + span * gl_t[q]
+                    acc += span * gl_wt[q] * (math.cos(th) ** two_a)
+            w0 = pref * acc
+        w1 = dk / a_b + t_star * w0
+        return w0, w1
+
+    # Matérn (nu in {0.5, 1.5, 2.5}): substitute t - t* = sqrt(kappa/a) * sinh(theta)
+    s = math.sqrt(kappa / a_b)
+    r0 = math.sqrt(kappa) / length_scale
+    th0 = math.asinh(-t_star / s)
+    th1 = math.asinh((1.0 - t_star) / s)
+    if nu_id == 0:
+        beta = 1.0
+    elif nu_id == 1:
+        beta = _SQRT_3
+    else:
+        beta = _SQRT_5
+
+    if th0 <= 0.0 and 0.0 <= th1:
+        th_peak = 0.0
+    elif th0 > 0.0:
+        th_peak = th0
+    else:
+        th_peak = th1
+
+    c_cut = math.cosh(th_peak) + 45.0 / (beta * r0)
+    th_max = math.acosh(c_cut)
+    lo = max(th0, -th_max)
+    hi = min(th1, th_max)
+    if hi <= lo:
+        w0 = 0.0
+    else:
+        if nu_id == 0:
+            pref = -scale / (length_scale * math.sqrt(a_b))
+        elif nu_id == 1:
+            pref = -scale * (3.0 / ell2) * s
+        else:
+            pref = -scale * (5.0 / (3.0 * ell2)) * s
+
+        acc = 0.0
+        n_segs = 2 if (lo < 0.0 and hi > 0.0) else 1
+        for seg in range(n_segs):
+            if n_segs == 2:
+                sa = lo if seg == 0 else 0.0
+                sb = 0.0 if seg == 0 else hi
+            else:
+                sa = lo
+                sb = hi
+            span = sb - sa
+            for q in range(n_gl):
+                th = sa + span * gl_t[q]
+                ch = math.cosh(th)
+                r = r0 * ch
+                if nu_id == 0:
+                    val = math.exp(-r)
+                elif nu_id == 1:
+                    val = math.exp(-beta * r) * ch
+                else:
+                    br = beta * r
+                    val = (1.0 + br) * math.exp(-br) * ch
+                acc += span * gl_wt[q] * val
+        w0 = pref * acc
+
+    w1 = dk / a_b + t_star * w0
+    return w0, w1
+
+
 @njit(parallel=True, cache=True)
 def _radial_gl_weights_batch_parallel(
     kind_id: int,
@@ -336,39 +491,42 @@ def _radial_gl_weights_batch_parallel(
     a_vec: np.ndarray,
     b_mat: np.ndarray,
     c_mat: np.ndarray,
+    k_r: np.ndarray,
+    k_x: np.ndarray,
     dc: np.ndarray,
     gl_t: np.ndarray,
     gl_wt: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Register-fused 32-pt Gauss-Legendre radial IG weights ``(w0[B, n_sv], w1_dc[B, C])``."""
+    """Register-fused radial IG weights ``(w0[B, n_sv], w1_dc[B, C])``."""
     n_b, n_sv = b_mat.shape
     n_out = dc.shape[0]
-    n_gl = gl_t.shape[0]
-    w0 = np.empty((n_b, n_sv), dtype=np.float64)
+    w0 = np.empty((n_b, n_sv), dtype=b_mat.dtype)
     w1_dc = np.zeros((n_b, n_out), dtype=np.float64)
 
     for b in prange(n_b):
-        a_b = a_vec[b]
+        a_b = float(a_vec[b])
         if a_b <= 1e-24:
             for j in range(n_sv):
                 w0[b, j] = 0.0
             continue
         for j in range(n_sv):
-            b_ij = b_mat[b, j]
-            c_ij = c_mat[b, j]
-            acc0 = 0.0
-            acc1 = 0.0
-            for q in range(n_gl):
-                t = gl_t[q]
-                wt = gl_wt[q]
-                u = max(a_b * t * t + b_ij * t + c_ij, 0.0)
-                gp = _radial_deriv_scalar(kind_id, scale, length_scale, alpha, nu_id, u)
-                tw = 2.0 * wt * gp
-                acc0 += tw
-                acc1 += tw * t
-            w0[b, j] = acc0
+            w0_ij, w1_ij = _radial_pair_weights(
+                kind_id,
+                scale,
+                length_scale,
+                alpha,
+                nu_id,
+                a_b,
+                float(b_mat[b, j]),
+                float(c_mat[b, j]),
+                float(k_r[b, j]),
+                float(k_x[b, j]),
+                gl_t,
+                gl_wt,
+            )
+            w0[b, j] = w0_ij
             for c in range(n_out):
-                w1_dc[b, c] += acc1 * dc[c, j]
+                w1_dc[b, c] += w1_ij * dc[c, j]
     return w0, w1_dc
 
 
@@ -382,37 +540,40 @@ def _radial_gl_weights_sv_parallel(
     a_vec: np.ndarray,
     b_mat: np.ndarray,
     c_mat: np.ndarray,
+    k_r: np.ndarray,
+    k_x: np.ndarray,
     gl_t: np.ndarray,
     gl_wt: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Parallel-over-SVs register-fused radial GL weights for small batches ``(B < 16)``."""
+    """Parallel-over-SVs register-fused radial IG weights for small batches ``(B < 16)``."""
     n_b, n_sv = b_mat.shape
-    n_gl = gl_t.shape[0]
-    w0 = np.empty((n_b, n_sv), dtype=np.float64)
+    w0 = np.empty((n_b, n_sv), dtype=b_mat.dtype)
     w1 = np.empty((n_b, n_sv), dtype=np.float64)
 
     for b in range(n_b):
-        a_b = a_vec[b]
+        a_b = float(a_vec[b])
         if a_b <= 1e-24:
             for j in prange(n_sv):
                 w0[b, j] = 0.0
                 w1[b, j] = 0.0
             continue
         for j in prange(n_sv):
-            b_ij = b_mat[b, j]
-            c_ij = c_mat[b, j]
-            acc0 = 0.0
-            acc1 = 0.0
-            for q in range(n_gl):
-                t = gl_t[q]
-                wt = gl_wt[q]
-                u = max(a_b * t * t + b_ij * t + c_ij, 0.0)
-                gp = _radial_deriv_scalar(kind_id, scale, length_scale, alpha, nu_id, u)
-                tw = 2.0 * wt * gp
-                acc0 += tw
-                acc1 += tw * t
-            w0[b, j] = acc0
-            w1[b, j] = acc1
+            w0_ij, w1_ij = _radial_pair_weights(
+                kind_id,
+                scale,
+                length_scale,
+                alpha,
+                nu_id,
+                a_b,
+                float(b_mat[b, j]),
+                float(c_mat[b, j]),
+                float(k_r[b, j]),
+                float(k_x[b, j]),
+                gl_t,
+                gl_wt,
+            )
+            w0[b, j] = w0_ij
+            w1[b, j] = w1_ij
     return w0, w1
 
 
@@ -425,6 +586,8 @@ def radial_gl_weights_numba(
     a_vec: np.ndarray,
     b_mat: np.ndarray,
     c_mat: np.ndarray,
+    k_r: np.ndarray,
+    k_x: np.ndarray,
     dc: np.ndarray,
     gl_t: np.ndarray,
     gl_wt: np.ndarray,
@@ -439,10 +602,10 @@ def radial_gl_weights_numba(
         nu_id = 2
     if b_mat.shape[0] >= 16:
         return _radial_gl_weights_batch_parallel(
-            kind_id, scale, length_scale, alpha, nu_id, a_vec, b_mat, c_mat, dc, gl_t, gl_wt
+            kind_id, scale, length_scale, alpha, nu_id, a_vec, b_mat, c_mat, k_r, k_x, dc, gl_t, gl_wt
         )
     w0, w1 = _radial_gl_weights_sv_parallel(
-        kind_id, scale, length_scale, alpha, nu_id, a_vec, b_mat, c_mat, gl_t, gl_wt
+        kind_id, scale, length_scale, alpha, nu_id, a_vec, b_mat, c_mat, k_r, k_x, gl_t, gl_wt
     )
     return w0, w1 @ dc.T
 
@@ -474,9 +637,9 @@ def _laplacian_ig_one_sv(
 
     for j in range(n_feat):
         wj = w_vec[j]
-        sv_j = sv_i[j]
-        diff_x = xb[j] - sv_j
-        diff_r = rb[j] - sv_j
+        sv_j = float(sv_i[j])
+        diff_x = float(xb[j]) - sv_j
+        diff_r = float(rb[j]) - sv_j
         u_x += wj * abs(diff_x)
         u_r += wj * abs(diff_r)
 
@@ -890,6 +1053,67 @@ def laplacian_deeplift_batch_numba(
     )
 
 
+@njit(parallel=True, cache=True)
+def laplacian_kernel_at_points_numba(
+    gamma: float,
+    scale: float,
+    sv: np.ndarray,
+    w_vec: np.ndarray,
+    z_pts: np.ndarray,
+) -> np.ndarray:
+    """Evaluate Laplacian kernel matrix ``K[B, n_sv]`` without 3D tensor allocation."""
+    n_b, n_feat = z_pts.shape
+    n_sv = sv.shape[0]
+    k_mat = np.empty((n_b, n_sv), dtype=np.float64)
+    for b in prange(n_b):
+        xb = z_pts[b]
+        for i in range(n_sv):
+            u = 0.0
+            for j in range(n_feat):
+                u += w_vec[j] * abs(xb[j] - sv[i, j])
+            k_mat[b, i] = scale * math.exp(-gamma * u)
+    return k_mat
+
+
+@njit(parallel=True, cache=True)
+def laplacian_grad_accum_numba(
+    gamma: float,
+    sv: np.ndarray,
+    w_vec: np.ndarray,
+    z_pts: np.ndarray,
+    delta: np.ndarray,
+    sv_weights: np.ndarray,
+    attr_out: np.ndarray,
+) -> None:
+    """Accumulate weighted Laplacian gradients ``attr[B, C, D]`` at points ``z_pts[B, D]``.
+
+    ``sv_weights[B, C, n_sv]`` holds ``w_q * (J_t @ dc)[b, c, i] * k_t[b, i]``.
+    """
+    n_b, n_feat = z_pts.shape
+    n_out = sv_weights.shape[1]
+    n_sv = sv.shape[0]
+    for b in prange(n_b):
+        xb = z_pts[b]
+        db = delta[b]
+        for i in range(n_sv):
+            sv_i = sv[i]
+            for j in range(n_feat):
+                dj = db[j]
+                if dj == 0.0:
+                    continue
+                diff = xb[j] - sv_i[j]
+                if diff > 0.0:
+                    sgn = 1.0
+                elif diff < 0.0:
+                    sgn = -1.0
+                else:
+                    sgn = 0.0
+                if sgn != 0.0:
+                    fac = -gamma * w_vec[j] * sgn * dj
+                    for c in range(n_out):
+                        attr_out[b, c, j] += sv_weights[b, c, i] * fac
+
+
 @njit(inline="always")
 def _next_u64(state: np.uint64) -> tuple[np.uint64, np.uint64]:
     """SplitMix64 step returning ``(new_state, random_u64)``."""
@@ -1045,9 +1269,9 @@ def _product_shapley_one_sv(
 
     for j in range(n_feat):
         gw = gamma * w_vec[j]
-        sv_j = sv_i[j]
-        dx = xb[j] - sv_j
-        dr = rb[j] - sv_j
+        sv_j = float(sv_i[j])
+        dx = float(xb[j]) - sv_j
+        dr = float(rb[j]) - sv_j
         if is_l1 == 0:
             uj = gw * dx * dx
             vj = gw * dr * dr
@@ -1325,10 +1549,12 @@ def _poly_shapley_batch_parallel(
             for m in range(1, degree):
                 s_pow[m] = 0.0
             for j in range(n_feat):
-                sv_j = sv[i, j]
-                dot_x += xb[j] * sv_j
-                dot_r += rb[j] * sv_j
-                dj = gamma * (xb[j] - rb[j]) * sv_j
+                sv_j = float(sv[i, j])
+                xb_j = float(xb[j])
+                rb_j = float(rb[j])
+                dot_x += xb_j * sv_j
+                dot_r += rb_j * sv_j
+                dj = gamma * (xb_j - rb_j) * sv_j
                 delta[j] = dj
                 p_val = dj
                 for m in range(1, degree):
