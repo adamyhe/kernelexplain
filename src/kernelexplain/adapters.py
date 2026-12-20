@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from kernelexplain.ir import KernelModel, KernelSpec
+from kernelexplain.ir import KernelEnsemble, KernelModel, KernelSpec
 from kernelexplain.links import AffineTransform, OutputLink
 
 
@@ -113,97 +113,82 @@ def _extract_scaler(step: Any) -> AffineTransform:
     )
 
 
-def _extract_gp_kernel(k: Any) -> tuple[KernelSpec, float]:
-    """Unwrap an sklearn GaussianProcess kernel into ``(KernelSpec, constant_offset)``."""
+def _extract_gp_kernels(k: Any) -> tuple[list[KernelSpec], float]:
+    """Unwrap an sklearn GaussianProcess kernel into ``(list[KernelSpec], constant_offset)``.
+
+    Supports arbitrary additive ``Sum`` combinations of ``RBF``, ``Matern``,
+    ``RationalQuadratic``, ``DotProduct``, ``ConstantKernel``, and ``WhiteKernel``,
+    as well as ``ConstantKernel * k`` products.
+    """
     cls_name = type(k).__name__
 
-    # Additive decomposition: drop WhiteKernel (zero off-diagonal / zero on test inputs)
-    # and extract additive ConstantKernel bias if present
+    if cls_name == "WhiteKernel":
+        return [], 0.0
+
+    if cls_name == "ConstantKernel":
+        return [], float(k.constant_value)
+
     if cls_name == "Sum":
-        k1, k2 = k.k1, k.k2
-        n1, n2 = type(k1).__name__, type(k2).__name__
-        if n1 == "WhiteKernel":
-            return _extract_gp_kernel(k2)
-        if n2 == "WhiteKernel":
-            return _extract_gp_kernel(k1)
-        if n1 == "ConstantKernel":
-            spec, bias = _extract_gp_kernel(k2)
-            return spec, bias + float(k1.constant_value)
-        if n2 == "ConstantKernel":
-            spec, bias = _extract_gp_kernel(k1)
-            return spec, bias + float(k2.constant_value)
-        raise TypeError(f"Unsupported Sum GP kernel: {k!r}")
+        specs1, bias1 = _extract_gp_kernels(k.k1)
+        specs2, bias2 = _extract_gp_kernels(k.k2)
+        return specs1 + specs2, bias1 + bias2
 
     if cls_name == "Product":
         k1, k2 = k.k1, k.k2
         n1, n2 = type(k1).__name__, type(k2).__name__
         if n1 == "ConstantKernel":
-            spec, bias = _extract_gp_kernel(k2)
+            specs, bias = _extract_gp_kernels(k2)
             c = float(k1.constant_value)
-            return (
-                KernelSpec(
-                    kind=spec.kind,
-                    gamma=spec.gamma,
-                    coef0=spec.coef0,
-                    degree=spec.degree,
-                    length_scale=spec.length_scale,
-                    alpha=spec.alpha,
-                    nu=spec.nu,
-                    scale=spec.scale * c,
-                    feature_weights=spec.feature_weights,
-                ),
-                bias * c,
-            )
-        if n2 == "ConstantKernel":
-            spec, bias = _extract_gp_kernel(k1)
+        elif n2 == "ConstantKernel":
+            specs, bias = _extract_gp_kernels(k1)
             c = float(k2.constant_value)
-            return (
-                KernelSpec(
-                    kind=spec.kind,
-                    gamma=spec.gamma,
-                    coef0=spec.coef0,
-                    degree=spec.degree,
-                    length_scale=spec.length_scale,
-                    alpha=spec.alpha,
-                    nu=spec.nu,
-                    scale=spec.scale * c,
-                    feature_weights=spec.feature_weights,
-                ),
-                bias * c,
+        else:
+            raise TypeError(f"Unsupported Product GP kernel: {k!r}")
+        scaled = [
+            KernelSpec(
+                kind=spec.kind,
+                gamma=spec.gamma,
+                coef0=spec.coef0,
+                degree=spec.degree,
+                length_scale=spec.length_scale,
+                alpha=spec.alpha,
+                nu=spec.nu,
+                scale=spec.scale * c,
+                feature_weights=spec.feature_weights,
             )
-        raise TypeError(f"Unsupported Product GP kernel: {k!r}")
+            for spec in specs
+        ]
+        return scaled, bias * c
 
     if cls_name == "RBF":
         ls = np.asarray(k.length_scale, dtype=np.float64)
         if ls.ndim == 0 or ls.size == 1:
             l_val = float(ls.ravel()[0])
-            return KernelSpec(kind="rbf", gamma=0.5 / (l_val * l_val)), 0.0
+            return [KernelSpec(kind="rbf", gamma=0.5 / (l_val * l_val))], 0.0
         # Anisotropic ARD RBF: exp(-0.5 * sum_j ((x_j - s_j) / ls_j)^2)
-        return KernelSpec(kind="rbf", gamma=0.5, feature_weights=1.0 / (ls * ls)), 0.0
+        return [KernelSpec(kind="rbf", gamma=0.5, feature_weights=1.0 / (ls * ls))], 0.0
 
     if cls_name == "Matern":
         ls = np.asarray(k.length_scale, dtype=np.float64)
         nu = float(k.nu)
         if ls.ndim == 0 or ls.size == 1:
-            return KernelSpec(kind="matern", length_scale=float(ls.ravel()[0]), nu=nu), 0.0
-        return (
-            KernelSpec(kind="matern", length_scale=1.0, nu=nu, feature_weights=1.0 / (ls * ls)),
-            0.0,
-        )
+            return [KernelSpec(kind="matern", length_scale=float(ls.ravel()[0]), nu=nu)], 0.0
+        return [
+            KernelSpec(kind="matern", length_scale=1.0, nu=nu, feature_weights=1.0 / (ls * ls))
+        ], 0.0
 
     if cls_name == "RationalQuadratic":
-        return (
+        return [
             KernelSpec(
                 kind="rational_quadratic",
                 length_scale=float(k.length_scale),
                 alpha=float(k.alpha),
-            ),
-            0.0,
-        )
+            )
+        ], 0.0
 
     if cls_name == "DotProduct":
         # DotProduct(sigma_0): sigma_0^2 + x . s
-        return KernelSpec(kind="linear", scale=1.0), float(k.sigma_0) ** 2
+        return [KernelSpec(kind="linear", scale=1.0)], float(k.sigma_0) ** 2
 
     raise TypeError(f"Unsupported GaussianProcess kernel: {k!r}")
 
@@ -239,16 +224,19 @@ def from_sklearn(
     estimator: Any,
     *,
     output: Literal["auto", "margin", "probability"] = "auto",
-) -> KernelModel:
-    """Convert a fitted scikit-learn (or cuML) kernel model/Pipeline into a :class:`KernelModel`.
+) -> KernelModel | KernelEnsemble:
+    """Convert a fitted scikit-learn (or cuML) kernel model, Pipeline, or ensemble into IR.
 
     Supported estimators:
-    - ``Pipeline`` containing ``StandardScaler`` / ``MinMaxScaler`` / ``RobustScaler`` + kernel model
+    - ``Pipeline`` containing ``StandardScaler`` / ``MinMaxScaler`` / ``RobustScaler`` + kernel model/ensemble
     - ``TransformedTargetRegressor`` wrapping any supported regressor
-    - ``SVR``, ``NuSVR``, ``SVC``, ``NuSVC`` (binary & OvO / ``OneVsRestClassifier``)
+    - ``CalibratedClassifierCV(..., method="sigmoid")`` (both ``ensemble=False`` and ``ensemble=True``)
+    - ``BaggingRegressor``, ``BaggingClassifier``, ``VotingRegressor``, ``VotingClassifier(voting="soft")``
+    - ``SVR``, ``NuSVR``, ``SVC``, ``NuSVC`` (binary & OvO / ``OneVsRestClassifier``, sklearn & cuML)
     - ``KernelRidge`` (single-output & multi-output; ``linear``, ``rbf``, ``poly``, ``sigmoid``, ``laplacian``)
     - ``GaussianProcessRegressor`` (``RBF``, ``Matern``, ``RationalQuadratic``, ``DotProduct``,
-      including ARD length scales, ``ConstantKernel``, ``WhiteKernel``, and ``normalize_y=True``)
+      including additive ``Sum`` kernels, ARD length scales, ``ConstantKernel``, ``WhiteKernel``,
+      and ``normalize_y=True``)
     """
     cls_name = type(estimator).__name__
 
@@ -261,34 +249,114 @@ def from_sklearn(
                 continue
             affine = _compose_affine(affine, _extract_scaler(step))
         km = from_sklearn(steps[-1][1], output=output)
-        if affine is not None:
-            km.input_transform = _compose_affine(affine, km.input_transform) if km.input_transform else affine
         feat_names = getattr(estimator, "feature_names_in_", None)
-        if feat_names is not None and km.feature_names is None:
-            km.feature_names = tuple(str(c) for c in feat_names)
+        fnames_tuple = tuple(str(c) for c in feat_names) if feat_names is not None else None
+        if isinstance(km, KernelEnsemble):
+            if affine is not None:
+                for m in km.models:
+                    m.input_transform = (
+                        _compose_affine(affine, m.input_transform) if m.input_transform else affine
+                    )
+            if fnames_tuple is not None and km.feature_names is None:
+                km.feature_names = fnames_tuple
+            return km
+        if affine is not None:
+            km.input_transform = (
+                _compose_affine(affine, km.input_transform) if km.input_transform else affine
+            )
+        if fnames_tuple is not None and km.feature_names is None:
+            km.feature_names = fnames_tuple
         return km
 
-    # Unwrap CalibratedClassifierCV(..., method="sigmoid", ensemble=False)
+    # Unwrap CalibratedClassifierCV(..., method="sigmoid", ensemble=False | True)
     if cls_name == "CalibratedClassifierCV":
         cal_list = getattr(estimator, "calibrated_classifiers_", None)
-        if not cal_list or len(cal_list) != 1:
-            raise ValueError(
-                "CalibratedClassifierCV requires ensemble=False (a single fitted calibrated estimator)."
-            )
-        cc = cal_list[0]
-        inner = from_sklearn(cc.estimator, output="margin")
-        if output in ("auto", "probability"):
-            cals = getattr(cc, "calibrators", [])
-            if len(cals) != 1 or not (hasattr(cals[0], "a_") and hasattr(cals[0], "b_")):
-                raise ValueError(
-                    "CalibratedClassifierCV only supports binary sigmoid (Platt) calibration."
+        if not cal_list:
+            raise ValueError("CalibratedClassifierCV is not fitted (no calibrated_classifiers_).")
+        members: list[KernelModel] = []
+        for cc in cal_list:
+            inner = from_sklearn(cc.estimator, output="margin")
+            if isinstance(inner, KernelEnsemble):
+                raise TypeError(
+                    "CalibratedClassifierCV wrapping an ensemble estimator is not supported."
                 )
-            inner.output_link = OutputLink(
-                kind="sigmoid",
-                platt_a=-float(cals[0].a_),
-                platt_b=-float(cals[0].b_),
+            if output in ("auto", "probability"):
+                cals = getattr(cc, "calibrators", [])
+                if len(cals) != 1 or not (hasattr(cals[0], "a_") and hasattr(cals[0], "b_")):
+                    raise ValueError(
+                        "CalibratedClassifierCV only supports binary sigmoid (Platt) calibration."
+                    )
+                inner.output_link = OutputLink(
+                    kind="sigmoid",
+                    platt_a=-float(cals[0].a_),
+                    platt_b=-float(cals[0].b_),
+                )
+            members.append(inner)
+        if len(members) == 1:
+            return members[0]
+        feat_names_raw = getattr(estimator, "feature_names_in_", None)
+        fnames = tuple(str(c) for c in feat_names_raw) if feat_names_raw is not None else None
+        return KernelEnsemble(
+            models=tuple(members),
+            weights=np.full(len(members), 1.0 / len(members), dtype=np.float64),
+            feature_names=fnames,
+            squeeze_output=members[0].squeeze_output,
+        )
+
+    # Unwrap BaggingRegressor / BaggingClassifier
+    if cls_name in ("BaggingRegressor", "BaggingClassifier"):
+        ests = getattr(estimator, "estimators_", None)
+        if not ests:
+            raise ValueError(f"{cls_name} is not fitted (no estimators_).")
+        n_feat_in = int(getattr(estimator, "n_features_in_", 0))
+        est_feats = getattr(estimator, "estimators_features_", None)
+        if est_feats is not None and n_feat_in > 0:
+            expected_idx = np.arange(n_feat_in)
+            for f_idx in est_feats:
+                if not np.array_equal(np.asarray(f_idx), expected_idx):
+                    raise ValueError(
+                        f"{cls_name} with feature subsampling (max_features < 1.0) is not supported."
+                    )
+        sub_out: Literal["auto", "margin", "probability"] = (
+            "probability" if cls_name == "BaggingClassifier" and output == "auto" else output
+        )
+        sub_models = [from_sklearn(sub, output=sub_out) for sub in ests]
+        feat_names_raw = getattr(estimator, "feature_names_in_", None)
+        fnames = tuple(str(c) for c in feat_names_raw) if feat_names_raw is not None else None
+        return KernelEnsemble(
+            models=tuple(sub_models),  # type: ignore[arg-type]
+            weights=np.full(len(sub_models), 1.0 / len(sub_models), dtype=np.float64),
+            feature_names=fnames,
+            squeeze_output=sub_models[0].squeeze_output,
+        )
+
+    # Unwrap VotingRegressor / VotingClassifier(voting="soft")
+    if cls_name in ("VotingRegressor", "VotingClassifier"):
+        if cls_name == "VotingClassifier" and getattr(estimator, "voting", "hard") != "soft":
+            raise ValueError(
+                "VotingClassifier requires voting='soft' (hard majority voting is non-differentiable)."
             )
-        return inner
+        ests = getattr(estimator, "estimators_", None)
+        if not ests:
+            raise ValueError(f"{cls_name} is not fitted (no estimators_).")
+        sub_out_v: Literal["auto", "margin", "probability"] = (
+            "probability" if cls_name == "VotingClassifier" and output == "auto" else output
+        )
+        sub_models = [from_sklearn(sub, output=sub_out_v) for sub in ests]
+        raw_weights = getattr(estimator, "weights", None)
+        if raw_weights is None:
+            w = np.full(len(sub_models), 1.0 / len(sub_models), dtype=np.float64)
+        else:
+            w = np.asarray(raw_weights, dtype=np.float64).ravel()
+            w = w / float(np.sum(w))
+        feat_names_raw = getattr(estimator, "feature_names_in_", None)
+        fnames = tuple(str(c) for c in feat_names_raw) if feat_names_raw is not None else None
+        return KernelEnsemble(
+            models=tuple(sub_models),  # type: ignore[arg-type]
+            weights=w,
+            feature_names=fnames,
+            squeeze_output=sub_models[0].squeeze_output,
+        )
 
     # Unwrap TransformedTargetRegressor
     if cls_name == "TransformedTargetRegressor":
@@ -297,11 +365,11 @@ def from_sklearn(
         func = getattr(estimator, "func", None)
         transformer = getattr(estimator, "transformer_", None)
         if func is np.log1p or inv is np.expm1:
-            inner.output_link = OutputLink(kind="expm1")
+            link = OutputLink(kind="expm1")
         elif func is np.log or inv is np.exp:
-            inner.output_link = OutputLink(kind="exp")
+            link = OutputLink(kind="exp")
         elif inv is not None:
-            inner.output_link = OutputLink(kind="custom", func=inv)
+            link = OutputLink(kind="custom", func=inv)
         elif transformer is not None and type(transformer).__name__ == "StandardScaler":
             y_scale = (
                 _to_numpy_f64(transformer.scale_).ravel()
@@ -313,14 +381,50 @@ def from_sklearn(
                 if transformer.mean_ is not None
                 else 0.0
             )
-            inner.output_link = OutputLink(kind="affine", y_scale=y_scale, y_center=y_center)
+            link = OutputLink(kind="affine", y_scale=y_scale, y_center=y_center)
         elif transformer is not None and hasattr(transformer, "inverse_transform"):
             def _inv_fn(z: np.ndarray, _t=transformer) -> np.ndarray:
                 orig_shape = z.shape
                 out = _t.inverse_transform(z.reshape(-1, 1))
                 return np.asarray(out, dtype=np.float64).reshape(orig_shape)
 
-            inner.output_link = OutputLink(kind="custom", func=_inv_fn)
+            link = OutputLink(kind="custom", func=_inv_fn)
+        else:
+            return inner
+
+        if isinstance(inner, KernelEnsemble):
+            if not link.is_affine:
+                raise ValueError(
+                    f"TransformedTargetRegressor with nonlinear link {link.kind!r} wrapping an "
+                    "ensemble regressor is not supported."
+                )
+            ys = np.broadcast_to(
+                np.asarray(link.y_scale, dtype=np.float64), (inner.n_outputs,)
+            ).copy()
+            yc = np.broadcast_to(
+                np.asarray(link.y_center, dtype=np.float64), (inner.n_outputs,)
+            ).copy()
+            for m in inner.models:
+                if not m.output_link.is_affine:
+                    raise ValueError(
+                        "Cannot compose affine target transform onto ensemble member with "
+                        f"nonlinear link {m.output_link.kind!r}."
+                    )
+                old_s = np.broadcast_to(
+                    np.asarray(m.output_link.y_scale, dtype=np.float64), (m.n_outputs,)
+                )
+                old_c = np.broadcast_to(
+                    np.asarray(m.output_link.y_center, dtype=np.float64), (m.n_outputs,)
+                )
+                m.output_link = OutputLink(
+                    kind="affine",
+                    y_scale=old_s * ys,
+                    y_center=old_c * ys,
+                )
+            inner.intercept = inner.intercept * ys + yc
+            return inner
+
+        inner.output_link = link
         return inner
 
     # Unwrap OneVsRestClassifier wrapping binary kernel classifiers (e.g. SVC, CalibratedClassifierCV)
@@ -603,7 +707,7 @@ def from_sklearn(
         alpha_raw = _to_numpy_f64(estimator.alpha_)
         squeeze = alpha_raw.ndim == 1 or alpha_raw.shape[1] == 1
         dc = alpha_raw.reshape(1, -1) if squeeze else alpha_raw.T
-        kspec, const_bias = _extract_gp_kernel(estimator.kernel_)
+        kspecs, const_bias = _extract_gp_kernels(estimator.kernel_)
         # Account for additive ConstantKernel (const_bias * sum(alpha)) and normalize_y
         intercept = const_bias * np.sum(dc, axis=1)
         y_mean = _to_numpy_f64(getattr(estimator, "_y_train_mean", np.zeros(dc.shape[0]))).ravel()
@@ -615,11 +719,33 @@ def from_sklearn(
         # Fold y_std and y_mean directly into dual_coef and intercept (exact for any multi-output GP!)
         dc = dc * y_std[:, None]
         intercept = intercept * y_std + y_mean
-        return KernelModel(
-            support_vectors=sv,
-            dual_coef=dc,
+        if not kspecs:
+            raise ValueError(f"GaussianProcessRegressor kernel has no non-constant terms: {estimator.kernel_!r}")
+        if len(kspecs) == 1:
+            return KernelModel(
+                support_vectors=sv,
+                dual_coef=dc,
+                intercept=intercept,
+                kernel=kspecs[0],
+                feature_names=feature_names,
+                squeeze_output=squeeze,
+            )
+        zero_b = np.zeros(dc.shape[0], dtype=np.float64)
+        gp_members = tuple(
+            KernelModel(
+                support_vectors=sv,
+                dual_coef=dc,
+                intercept=zero_b,
+                kernel=ks,
+                feature_names=feature_names,
+                squeeze_output=squeeze,
+            )
+            for ks in kspecs
+        )
+        return KernelEnsemble(
+            models=gp_members,
+            weights=np.ones(len(gp_members), dtype=np.float64),
             intercept=intercept,
-            kernel=kspec,
             feature_names=feature_names,
             squeeze_output=squeeze,
         )
@@ -631,8 +757,8 @@ def to_kernel_model(
     model: Any,
     *,
     output: Literal["auto", "margin", "probability"] = "auto",
-) -> KernelModel:
-    """Coerce a :class:`KernelModel` or scikit-learn/cuML estimator into a :class:`KernelModel`."""
-    if isinstance(model, KernelModel):
+) -> KernelModel | KernelEnsemble:
+    """Coerce a :class:`KernelModel`, :class:`KernelEnsemble`, or sklearn/cuML estimator into IR."""
+    if isinstance(model, (KernelModel, KernelEnsemble)):
         return model
     return from_sklearn(model, output=output)

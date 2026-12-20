@@ -21,7 +21,7 @@ from kernelexplain.backends import (
     to_host,
 )
 from kernelexplain.backends.numba import dinuc_shuffle_numba
-from kernelexplain.ir import KernelModel
+from kernelexplain.ir import KernelEnsemble, KernelModel
 from kernelexplain.kernels import (
     AttrSpace,
     _kernel_g_and_deriv,
@@ -140,6 +140,16 @@ def uniform_sequence_baseline(
 ) -> float | np.ndarray:
     """Exact analytical baseline score under a uniform distribution over ``alphabet``."""
     km = to_kernel_model(model, output=output)
+    if isinstance(km, KernelEnsemble):
+        val = km.intercept.copy()
+        for m, w in zip(km.models, km.weights):
+            sub = np.asarray(
+                uniform_sequence_baseline(m, alphabet=alphabet, space=space), dtype=np.float64
+            ).ravel()
+            val += float(w) * sub
+        if km.squeeze_output and km.n_outputs == 1:
+            return float(val[0])
+        return val
     a_size = len(alphabet)
     if km.n_features % a_size != 0:
         raise ValueError(f"n_features={km.n_features} not divisible by len(alphabet)={a_size}.")
@@ -181,6 +191,31 @@ def ism_sequence(
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}.")
     km = to_kernel_model(model, output=output)
+    if isinstance(km, KernelEnsemble):
+        a_size = len(alphabet)
+        q_codes = encode_sequence(sequences, alphabet=alphabet)
+        was_single = isinstance(sequences, str) or (
+            isinstance(sequences, np.ndarray) and sequences.ndim == 1
+        )
+        n_q, seq_len = q_codes.shape
+        acc = np.zeros((n_q, km.n_outputs, a_size, seq_len), dtype=np.float64)
+        for m, w in zip(km.models, km.weights):
+            sub = ism_sequence(
+                m,
+                q_codes,
+                alphabet=alphabet,
+                space=space,
+                backend=backend,
+                dtype=dtype,
+                batch_size=batch_size,
+            )
+            if sub.ndim == 3:
+                sub = sub[:, None, :, :]
+            acc += float(w) * sub
+        if km.squeeze_output and km.n_outputs == 1:
+            acc = acc[:, 0, :, :]
+            return acc[0] if was_single else acc
+        return acc[0] if was_single else acc
     if km.kernel.feature_weights is not None or km.input_transform is not None:
         raise ValueError("ism_sequence requires unweighted one-hot sequences without input scaling.")
     a_size = len(alphabet)
@@ -291,6 +326,40 @@ def explain_sequence(
         raise ValueError(f"batch_size must be positive, got {batch_size}.")
 
     km = to_kernel_model(model, output=output)
+    if isinstance(km, KernelEnsemble):
+        a_size = len(alphabet)
+        q_codes = encode_sequence(sequences, alphabet=alphabet)
+        was_single = isinstance(sequences, str) or (
+            isinstance(sequences, np.ndarray) and sequences.ndim == 1
+        )
+        n_q, seq_len = q_codes.shape
+        shared_ref: Any = reference
+        if isinstance(reference, str) and reference == "dinuc_shuffle":
+            shared_ref = dinuc_shuffle(
+                q_codes, alphabet=alphabet, n_shuffles=n_shuffles, random_state=random_state
+            )
+        acc = np.zeros((n_q, km.n_outputs, a_size, seq_len), dtype=np.float64)
+        for m, w in zip(km.models, km.weights):
+            sub = explain_sequence(
+                m,
+                q_codes,
+                alphabet=alphabet,
+                mode=mode,
+                reference=shared_ref,
+                n_shuffles=n_shuffles,
+                random_state=random_state,
+                space=space,
+                backend=backend,
+                dtype=dtype,
+                batch_size=batch_size,
+            )
+            if sub.ndim == 3:
+                sub = sub[:, None, :, :]
+            acc += float(w) * sub
+        if km.squeeze_output and km.n_outputs == 1:
+            acc = acc[:, 0, :, :]
+            return acc[0] if was_single else acc
+        return acc[0] if was_single else acc
     if km.kernel.feature_weights is not None or km.input_transform is not None:
         raise ValueError(
             "explain_sequence requires unweighted one-hot sequences without input scaling."

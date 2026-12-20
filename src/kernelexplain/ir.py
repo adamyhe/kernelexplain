@@ -202,3 +202,129 @@ class KernelModel:
         if self.squeeze_output and self.n_outputs == 1:
             return out[:, 0]
         return out
+
+
+@dataclass
+class KernelEnsemble:
+    """Weighted additive ensemble of :class:`KernelModel` instances.
+
+    Predicts ``f(x) = intercept + sum_m weights[m] * models[m].predict_2d(x)``.
+    Because Integrated Gradients, DeepLIFT, interventional Shapley, and single-pass ISM
+    are all linear in the explained function, exact attributions decompose directly as
+    ``sum_m weights[m] * attr(models[m])``.
+    """
+
+    models: tuple[KernelModel, ...]
+    weights: np.ndarray | None = None
+    intercept: np.ndarray | None = None
+    feature_names: tuple[str, ...] | None = None
+    output_names: tuple[str, ...] | None = None
+    squeeze_output: bool = True
+
+    def __post_init__(self) -> None:
+        raw_models = tuple(self.models)
+        if not raw_models:
+            raise ValueError("KernelEnsemble requires at least one model.")
+
+        if self.weights is None:
+            raw_w = np.ones(len(raw_models), dtype=np.float64)
+        else:
+            raw_w = np.ascontiguousarray(self.weights, dtype=np.float64).ravel()
+            if raw_w.shape[0] != len(raw_models):
+                raise ValueError(
+                    f"weights length {raw_w.shape[0]} != number of models {len(raw_models)}."
+                )
+
+        # Flatten nested KernelEnsembles so .models is always flat tuple[KernelModel, ...]
+        flat_models: list[KernelModel] = []
+        flat_weights: list[float] = []
+        extra_intercept: np.ndarray | None = None
+        for m, w in zip(raw_models, raw_w):
+            if isinstance(m, KernelEnsemble):
+                for sub_m, sub_w in zip(m.models, m.weights):
+                    flat_models.append(sub_m)
+                    flat_weights.append(float(w * sub_w))
+                b_contrib = float(w) * m.intercept
+                extra_intercept = (
+                    b_contrib.copy() if extra_intercept is None else extra_intercept + b_contrib
+                )
+            elif isinstance(m, KernelModel):
+                flat_models.append(m)
+                flat_weights.append(float(w))
+            else:
+                raise TypeError(
+                    f"KernelEnsemble members must be KernelModel or KernelEnsemble, got {type(m).__name__!r}."
+                )
+
+        first = flat_models[0]
+        for m in flat_models[1:]:
+            if m.n_features != first.n_features:
+                raise ValueError(
+                    f"All ensemble members must have the same n_features "
+                    f"({first.n_features} != {m.n_features})."
+                )
+            if m.n_outputs != first.n_outputs:
+                raise ValueError(
+                    f"All ensemble members must have the same n_outputs "
+                    f"({first.n_outputs} != {m.n_outputs})."
+                )
+
+        self.models = tuple(flat_models)
+        self.weights = np.ascontiguousarray(flat_weights, dtype=np.float64)
+
+        if self.intercept is None:
+            b = np.zeros(first.n_outputs, dtype=np.float64)
+        else:
+            b = np.ascontiguousarray(self.intercept, dtype=np.float64).ravel()
+            if b.shape[0] != first.n_outputs:
+                raise ValueError(f"intercept length {b.shape[0]} != n_outputs {first.n_outputs}.")
+        if extra_intercept is not None:
+            b = b + extra_intercept
+        self.intercept = b
+
+        if self.feature_names is None:
+            self.feature_names = first.feature_names
+        if self.output_names is None:
+            self.output_names = first.output_names
+
+    @property
+    def n_models(self) -> int:
+        return len(self.models)
+
+    @property
+    def n_support(self) -> int:
+        return sum(m.n_support for m in self.models)
+
+    @property
+    def n_features(self) -> int:
+        return self.models[0].n_features
+
+    @property
+    def n_outputs(self) -> int:
+        return self.models[0].n_outputs
+
+    @property
+    def sv_dtype(self) -> np.dtype:
+        if all(m.sv_dtype == np.float32 for m in self.models):
+            return np.dtype(np.float32)
+        return np.dtype(np.float64)
+
+    def predict_linear(self, x: np.ndarray) -> np.ndarray:
+        """Evaluate weighted sum of member linear margins ``[N, C]`` (always 2D)."""
+        arr = np.asarray(x, dtype=np.float64)
+        n_q = 1 if arr.ndim == 1 else arr.shape[0]
+        out = np.broadcast_to(self.intercept[None, :], (n_q, self.n_outputs)).copy()
+        for m, w in zip(self.models, self.weights):
+            out += float(w) * m.predict_linear(x)
+        return out
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        """Evaluate full ensemble predictions; squeezed to ``[N]`` if single-output."""
+        arr = np.asarray(x, dtype=np.float64)
+        n_q = 1 if arr.ndim == 1 else arr.shape[0]
+        out = np.broadcast_to(self.intercept[None, :], (n_q, self.n_outputs)).copy()
+        for m, w in zip(self.models, self.weights):
+            out += float(w) * m.output_link.apply(m.predict_linear(x))
+        if self.squeeze_output and self.n_outputs == 1:
+            return out[:, 0]
+        return out
