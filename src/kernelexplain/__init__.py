@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
+
 from kernelexplain.adapters import from_sklearn, to_kernel_model
 from kernelexplain.backends import BackendName, DTypeName, cupy_available
 from kernelexplain.ir import KernelEnsemble, KernelKind, KernelModel, KernelSpec
@@ -17,7 +19,10 @@ from kernelexplain.sequence import (
     uniform_sequence_baseline,
 )
 
-__version__ = "0.1.0"
+try:
+    __version__ = version("kernelexplain")
+except PackageNotFoundError:
+    __version__ = "0.1.0"
 
 __all__ = [
     "AffineTransform",
