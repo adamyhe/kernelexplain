@@ -1164,33 +1164,33 @@ def dinuc_shuffle_numba(
 
         state = np.uint64(seeds[i])
         last_v = np.zeros(alphabet_size, dtype=np.int32)
+        in_tree = np.zeros(alphabet_size, dtype=np.uint8)
         adj = np.empty((alphabet_size, seq_len), dtype=np.uint8)
         pos = np.empty(alphabet_size, dtype=np.int32)
-        max_hops = n_active + 1
 
         for s in range(n_shuffles):
+            # Sample a uniform random spanning arborescence rooted at `root`
+            # via Wilson's loop-erased random walk (exact in polynomial time
+            # for any alphabet size, including 20-aa proteins).
             if n_active > 0:
-                while True:
-                    for a_idx in range(n_active):
-                        u = active[a_idx]
-                        cnt = edge_cnt[u]
+                for u in range(alphabet_size):
+                    in_tree[u] = 0
+                in_tree[root] = 1
+                for a_idx in range(n_active):
+                    u = active[a_idx]
+                    if in_tree[u] != 0:
+                        continue
+                    cur = u
+                    while in_tree[cur] == 0:
+                        cnt = edge_cnt[cur]
                         state, rv = _next_u64(state)
-                        pick = int(rv % np.uint64(cnt))
-                        last_v[u] = int(edges[u, pick])
-                    ok = True
-                    for a_idx in range(n_active):
-                        cur = active[a_idx]
-                        reached = False
-                        for _ in range(max_hops):
-                            if cur == root:
-                                reached = True
-                                break
-                            cur = last_v[cur]
-                        if not reached:
-                            ok = False
-                            break
-                    if ok:
-                        break
+                        nxt = int(edges[cur, int(rv % np.uint64(cnt))])
+                        last_v[cur] = nxt
+                        cur = nxt
+                    cur = u
+                    while in_tree[cur] == 0:
+                        in_tree[cur] = 1
+                        cur = last_v[cur]
 
             for u in range(alphabet_size):
                 cnt = edge_cnt[u]

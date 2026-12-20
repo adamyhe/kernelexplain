@@ -2,6 +2,12 @@
 
 All notable changes to `kernelexplain` will be documented in this file.
 
+## [0.1.1] - 2026-12-20
+
+### Changed
+- Upgraded `dinuc_shuffle_numba` to Wilson's loop-erased random walk for exact uniform spanning-arborescence sampling in polynomial time across arbitrary alphabet sizes (including clustered 20-aa proteins).
+- Moved `dev` dependencies to PEP 735 `[dependency-groups]` and removed the unused `[sklearn]` optional extra from PyPI package metadata.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
