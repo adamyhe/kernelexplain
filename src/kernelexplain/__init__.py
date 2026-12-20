@@ -22,7 +22,7 @@ from kernelexplain.sequence import (
 try:
     __version__ = version("kernelexplain")
 except PackageNotFoundError:
-    __version__ = "0.1.1"
+    __version__ = "unknown"
 
 __all__ = [
     "AffineTransform",
