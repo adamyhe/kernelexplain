@@ -10,22 +10,27 @@ from kernelexplain.ir import KernelModel, KernelSpec
 from kernelexplain.links import AffineTransform, OutputLink
 
 
-def _to_numpy_f64(arr: Any) -> np.ndarray:
-    """Safely convert NumPy, SciPy sparse, or CuPy/cuML arrays to contiguous float64."""
-    if hasattr(arr, "get") and callable(arr.get):
+def _unwrap_array(arr: Any) -> np.ndarray:
+    """Convert NumPy, CuPy, CumlArray, cuDF/pandas, or SciPy sparse arrays to a NumPy array."""
+    if hasattr(arr, "to_output") and callable(arr.to_output):
+        arr = arr.to_output("numpy")
+    elif hasattr(arr, "get") and callable(arr.get):
         arr = arr.get()
-    if hasattr(arr, "toarray") and callable(arr.toarray):
+    elif hasattr(arr, "to_numpy") and callable(arr.to_numpy):
+        arr = arr.to_numpy()
+    elif hasattr(arr, "toarray") and callable(arr.toarray):
         arr = arr.toarray()
-    return np.ascontiguousarray(np.asarray(arr, dtype=np.float64))
+    return np.asarray(arr)
+
+
+def _to_numpy_f64(arr: Any) -> np.ndarray:
+    """Safely convert NumPy, SciPy sparse, or CuPy/cuML/cuDF arrays to contiguous float64."""
+    return np.ascontiguousarray(_unwrap_array(arr), dtype=np.float64)
 
 
 def _to_numpy_sv(arr: Any) -> np.ndarray:
     """Convert support vectors to contiguous float32 (if already float32) or float64."""
-    if hasattr(arr, "get") and callable(arr.get):
-        arr = arr.get()
-    if hasattr(arr, "toarray") and callable(arr.toarray):
-        arr = arr.toarray()
-    np_arr = np.asarray(arr)
+    np_arr = _unwrap_array(arr)
     dt = np.float32 if np_arr.dtype == np.float32 else np.float64
     return np.ascontiguousarray(np_arr, dtype=dt)
 
@@ -205,7 +210,18 @@ def _extract_gp_kernel(k: Any) -> tuple[KernelSpec, float]:
 
 def _extract_svm_kernel_spec(est: Any) -> KernelSpec:
     kind = str(est.kernel)
-    gamma = float(getattr(est, "_gamma", getattr(est, "gamma", 1.0)))
+    gamma_raw = getattr(est, "_gamma", None)
+    if gamma_raw is None:
+        gamma_raw = getattr(est, "_gamma_val", None)
+    if gamma_raw is None:
+        gamma_raw = getattr(est, "gamma", 1.0)
+    try:
+        gamma = float(gamma_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Could not resolve numeric gamma from estimator (gamma={gamma_raw!r}). "
+            "Ensure the estimator is fitted or construct a KernelModel directly."
+        ) from exc
     coef0 = float(getattr(est, "coef0", 0.0))
     degree = int(getattr(est, "degree", 3))
     if kind == "linear":
@@ -417,10 +433,72 @@ def from_sklearn(
             squeeze_output=True,
         )
 
-    # SVC / NuSVC
+    # SVC / NuSVC (sklearn or cuML)
     if cls_name in ("SVC", "NuSVC"):
-        classes = getattr(estimator, "classes_", None)
+        # cuML SVC(probability=True) delegates calibration to an internal CalibratedClassifierCV
+        if (
+            output == "probability"
+            and getattr(estimator, "prob_svc", None) is not None
+            and not hasattr(estimator, "probA_")
+        ):
+            return from_sklearn(estimator.prob_svc, output=output)
+
+        classes_raw = getattr(estimator, "classes_", None)
+        classes = _unwrap_array(classes_raw).ravel() if classes_raw is not None else None
         n_classes = len(classes) if classes is not None else 2
+
+        # cuML multiclass SVC delegates to an internal multiclass_svm wrapper
+        mc_svm = getattr(estimator, "multiclass_svm", None)
+        if n_classes > 2 and mc_svm is not None:
+            mc_inner = getattr(mc_svm, "multiclass_estimator", mc_svm)
+            if type(mc_inner).__name__ == "OneVsRestClassifier":
+                return from_sklearn(mc_inner, output=output)
+            sub_ests = getattr(mc_inner, "estimators_", None)
+            if sub_ests:
+                if output == "probability":
+                    raise ValueError(
+                        "Multi-class probability attribution on cuML SVC is not supported via "
+                        "native multiclass_svm; use output='margin' or OneVsRestClassifier."
+                    )
+                sub_models = [from_sklearn(sub, output="margin") for sub in sub_ests]
+                first = sub_models[0]
+                for m in sub_models[1:]:
+                    if not _kernels_equal(m.kernel, first.kernel):
+                        raise ValueError(
+                            "All multiclass SVC sub-estimators must share the same kernel."
+                        )
+                total_sv = sum(m.n_support for m in sub_models)
+                n_out = len(sub_models)
+                sv_all = np.vstack([m.support_vectors for m in sub_models])
+                dual_all = np.zeros((n_out, total_sv), dtype=np.float64)
+                intercept_all = np.zeros((n_out,), dtype=np.float64)
+                offset = 0
+                for idx, m in enumerate(sub_models):
+                    dual_all[idx, offset : offset + m.n_support] = m.dual_coef[0]
+                    intercept_all[idx] = m.intercept[0]
+                    offset += m.n_support
+                if n_out == n_classes:
+                    out_names = (
+                        tuple(str(c) for c in classes) if classes is not None else None
+                    )
+                else:
+                    out_names = tuple(
+                        f"{classes[i] if classes is not None else i}_vs_"
+                        f"{classes[j] if classes is not None else j}"
+                        for i in range(n_classes)
+                        for j in range(i + 1, n_classes)
+                    )
+                return KernelModel(
+                    support_vectors=sv_all,
+                    dual_coef=dual_all,
+                    intercept=intercept_all,
+                    kernel=first.kernel,
+                    input_transform=first.input_transform,
+                    feature_names=feature_names,
+                    output_names=out_names,
+                    squeeze_output=False,
+                )
+
         sv = _to_numpy_sv(estimator.support_vectors_)
         b = _to_numpy_f64(estimator.intercept_).ravel()
         kernel = _extract_svm_kernel_spec(estimator)
@@ -432,6 +510,12 @@ def from_sklearn(
                 if not getattr(estimator, "probability", False):
                     raise ValueError(
                         "output='probability' requires SVC/NuSVC fitted with probability=True."
+                    )
+                if not (hasattr(estimator, "probA_") and hasattr(estimator, "probB_")):
+                    raise ValueError(
+                        "Estimator does not expose Platt scaling parameters (probA_, probB_). "
+                        "Use CalibratedClassifierCV(..., method='sigmoid', ensemble=False) or "
+                        "output='margin'."
                     )
                 # LIBSVM / sklearn Platt scaling: P(y=1|f) = 1 / (1 + exp(probA * f - probB))
                 prob_a = float(_to_numpy_f64(estimator.probA_).ravel()[0])
@@ -453,7 +537,7 @@ def from_sklearn(
                 "Multi-class probability attribution is supported via OneVsRestClassifier(SVC(probability=True)); "
                 "for native multi-class OvO SVC, use output='margin'."
             )
-        n_sv_per_cls = np.asarray(estimator.n_support_, dtype=np.int64)
+        n_sv_per_cls = np.asarray(_unwrap_array(estimator.n_support_), dtype=np.int64)
         starts = np.concatenate([[0], np.cumsum(n_sv_per_cls)])
         dc_raw = _to_numpy_f64(estimator.dual_coef_)  # shape (n_classes - 1, n_sv)
         n_pairs = n_classes * (n_classes - 1) // 2

@@ -335,3 +335,101 @@ def test_transformed_target_regressor_multioutput_standard_scaler() -> None:
         np.testing.assert_allclose(
             phi.sum(axis=2), ttr.predict(x_te) - ttr.predict(ref[None, :]), rtol=1e-10, atol=1e-10
         )
+
+
+def test_cuml_like_svr_and_svc_adapters() -> None:
+    class _MockCumlArray:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def to_output(self, fmt: str) -> np.ndarray:
+            assert fmt == "numpy"
+            return self._arr
+
+    class _MockCuDFSeries:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def to_numpy(self) -> np.ndarray:
+            return self._arr
+
+    class SVR:
+        def __init__(self, sv: np.ndarray, dc: np.ndarray, b: np.ndarray, gamma_val: float) -> None:
+            self.kernel = "rbf"
+            self.gamma = "scale"
+            self._gamma_val = gamma_val
+            self.support_vectors_ = _MockCumlArray(sv)
+            self.dual_coef_ = _MockCumlArray(dc)
+            self.intercept_ = _MockCuDFSeries(b)
+
+    class SVC:
+        def __init__(
+            self,
+            sv: np.ndarray | None = None,
+            dc: np.ndarray | None = None,
+            b: np.ndarray | None = None,
+            gamma_val: float = 0.25,
+            classes: np.ndarray | None = None,
+            multiclass_svm=None,
+            probability: bool = False,
+            prob_svc=None,
+        ) -> None:
+            self.kernel = "rbf"
+            self.gamma = "auto"
+            self._gamma_val = gamma_val
+            self.support_vectors_ = _MockCumlArray(sv) if sv is not None else None
+            self.dual_coef_ = _MockCumlArray(dc) if dc is not None else None
+            self.intercept_ = _MockCuDFSeries(b) if b is not None else None
+            self.classes_ = _MockCuDFSeries(classes) if classes is not None else None
+            self.multiclass_svm = multiclass_svm
+            self.probability = probability
+            self.prob_svc = prob_svc
+
+    class _MockMulticlassWrapper:
+        def __init__(self, estimators) -> None:
+            self.multiclass_estimator = type("_Inner", (), {"estimators_": estimators})()
+
+    rng = np.random.default_rng(71)
+    sv = rng.normal(size=(20, 4)).astype(np.float32)
+    dc = rng.normal(size=(1, 20)).astype(np.float32)
+    b = np.array([0.15], dtype=np.float32)
+    x = rng.normal(size=(6, 4))
+    ref = np.zeros(4)
+
+    # 1. cuML SVR with gamma="scale" -> _gamma_val, float32 SV preserved
+    cuml_svr = SVR(sv, dc, b, gamma_val=0.35)
+    km = ke.from_sklearn(cuml_svr)
+    assert km.sv_dtype == np.float32
+    assert km.kernel.gamma == pytest.approx(0.35)
+    phi = ke.explain(cuml_svr, x, reference=ref, method="ig", backend="cpu")
+    np.testing.assert_allclose(
+        phi.sum(axis=1), km.predict(x) - km.predict(ref[None, :])[0], rtol=1e-6, atol=1e-6
+    )
+
+    # 2. cuML multiclass SVC via multiclass_svm (3 binary OvO sub-estimators)
+    subs = [
+        SVC(
+            sv=rng.normal(size=(10, 4)).astype(np.float32),
+            dc=rng.normal(size=(1, 10)).astype(np.float32),
+            b=np.array([0.1 * k], dtype=np.float32),
+            gamma_val=0.35,
+        )
+        for k in range(3)
+    ]
+    cuml_mc = SVC(
+        classes=np.array([0, 1, 2]),
+        multiclass_svm=_MockMulticlassWrapper(subs),
+    )
+    km_mc = ke.from_sklearn(cuml_mc, output="margin")
+    assert km_mc.n_outputs == 3
+    assert km_mc.n_support == 30
+    assert km_mc.sv_dtype == np.float32
+    phi_mc = ke.explain(cuml_mc, x, reference=ref, method="ig", backend="cpu")
+    np.testing.assert_allclose(
+        phi_mc.sum(axis=2), km_mc.predict(x) - km_mc.predict(ref[None, :]), rtol=1e-6, atol=1e-6
+    )
+
+    # 3. cuML SVC(probability=True) without probA_/probB_ raises a clear error
+    cuml_prob_missing = SVC(sv=sv, dc=dc, b=b, gamma_val=0.35, classes=np.array([0, 1]), probability=True)
+    with pytest.raises(ValueError, match="probA_"):
+        ke.from_sklearn(cuml_prob_missing, output="probability")
