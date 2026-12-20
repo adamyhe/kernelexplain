@@ -25,7 +25,7 @@ Keep `kernelexplain` domain-agnostic: it owns feature-space attribution `(N, D) 
 
 ```bash
 .venv/bin/pytest -q                # full test suite (runs CuPy GPU parity when CUDA is available)
-.venv/bin/ruff check src tests     # linter (line-length = 100, target py310)
+.venv/bin/ruff check src tests     # linter (line-length = 100, target py311)
 ```
 
 ## Mathematical & Engineering Invariants
@@ -50,7 +50,7 @@ Preserve these invariants when modifying attribution code or adding kernels/back
    - Keep `sv_chunk` additive chunking working across all linear-margin paths and 2-pass nonlinear-link IG (default `16_384` on CuPy when `n_support > 32_768`).
    - Upload `support_vectors` and compute `sv_w2` in chunks inside `KernelExplainer` so peak VRAM does not spike with full-size temporary copies.
 5. **Backend & Python compatibility:**
-   - Target Python `>=3.10` (avoid 3.11+-only runtime imports like `typing.Self`).
+   - Target Python `>=3.11`.
    - Keep CPU Numba and CuPy CUDA kernels in strict numerical parity (`~1e-11` in `float64`, `~1e-4` in `float32` mixed precision), and test both small-batch (`B < 16`, SV-parallel) and large-batch (`B >= 16`, batch-parallel) CPU paths.
 
 ## Testing Expectations
