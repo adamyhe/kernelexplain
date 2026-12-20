@@ -1,4 +1,4 @@
-"""Adapters converting scikit-learn, cuML, and HarpeSVR estimators into KernelModel IR."""
+"""Adapters converting scikit-learn and cuML estimators into KernelModel IR."""
 
 from __future__ import annotations
 
@@ -543,40 +543,12 @@ def from_sklearn(
     raise TypeError(f"Unsupported estimator type for from_sklearn(): {cls_name!r}")
 
 
-def from_harpe_svr(model: Any) -> KernelModel:
-    """Convert a ``harpe_svr.HarpeSVR`` model into a :class:`KernelModel`."""
-    from harpe_svr.encoding import encode_features
-
-    sv = encode_features(model.sv_codes, encoding=model.encoding, dtype=np.float64)
-    dc = np.ascontiguousarray(model.dual_coef, dtype=np.float64).reshape(1, -1)
-    b = np.array([float(model.intercept)], dtype=np.float64)
-    y_scale = float(getattr(model, "y_scale", 1.0))
-    y_center = float(getattr(model, "y_center", 0.0))
-    t_trans = str(getattr(model, "target_transform", "none"))
-    if t_trans == "log1p":
-        link = OutputLink(kind="expm1", y_scale=y_scale, y_center=y_center)
-    elif y_scale != 1.0 or y_center != 0.0:
-        link = OutputLink(kind="affine", y_scale=y_scale, y_center=y_center)
-    else:
-        link = OutputLink(kind="identity")
-    return KernelModel(
-        support_vectors=sv,
-        dual_coef=dc,
-        intercept=b,
-        kernel=KernelSpec(kind="rbf", gamma=float(model.gamma)),
-        output_link=link,
-        squeeze_output=True,
-    )
-
-
 def to_kernel_model(
     model: Any,
     *,
     output: Literal["auto", "margin", "probability"] = "auto",
 ) -> KernelModel:
-    """Coerce a :class:`KernelModel`, scikit-learn/cuML estimator, or ``HarpeSVR`` into a :class:`KernelModel`."""
+    """Coerce a :class:`KernelModel` or scikit-learn/cuML estimator into a :class:`KernelModel`."""
     if isinstance(model, KernelModel):
         return model
-    if type(model).__name__ == "HarpeSVR" and hasattr(model, "sv_codes"):
-        return from_harpe_svr(model)
     return from_sklearn(model, output=output)

@@ -4,7 +4,7 @@ Guidance for coding agents working in `kernelexplain`.
 
 ## Overview
 
-`kernelexplain` provides exact, closed-form, and 1D-reduced feature attribution (`ig`, `deeplift`, `shapley`) plus single-pass sequence attribution/ISM for kernel machines (`SVC`, `SVR`, `NuSVC`, `NuSVR`, `KernelRidge`, `GaussianProcessRegressor`, `cuML`, `HarpeSVR`, and direct `KernelModel` IR).
+`kernelexplain` provides exact, closed-form, and 1D-reduced feature attribution (`ig`, `deeplift`, `shapley`) plus single-pass sequence attribution/ISM for kernel machines (`SVC`, `SVR`, `NuSVC`, `NuSVR`, `KernelRidge`, `GaussianProcessRegressor`, `cuML`, and direct `KernelModel` IR).
 
 Keep `kernelexplain` domain-agnostic: it owns feature-space attribution `(N, D) -> (N, D)` and generic one-hot sequence utilities (`explain_sequence`, `ism_sequence`, `dinuc_shuffle`). Downstream domain pipelines (e.g., genomic BigWig projection in `pydreg`) should construct `KernelModel` / `KernelExplainer` on their own side rather than adding domain dependencies here.
 
@@ -12,7 +12,7 @@ Keep `kernelexplain` domain-agnostic: it owns feature-space attribution `(N, D) 
 
 - `src/kernelexplain/ir.py` — `KernelSpec` (7 kernel families: `linear`, `poly`, `sigmoid`, `rbf`, `laplacian`, `rational_quadratic`, `matern`) and `KernelModel` IR.
 - `src/kernelexplain/links.py` — `AffineTransform` (input scaling) and `OutputLink` (`identity`, `affine`, `expm1`, `exp`, `sigmoid`, coupled `ovr_sigmoid`, `custom`) with `apply()`, `derivative()`, `jacobian()`, and `rescale_multiplier()`.
-- `src/kernelexplain/adapters.py` — `from_sklearn()`, `from_harpe_svr()`, `to_kernel_model()`. Unwraps `Pipeline` scalers, `TransformedTargetRegressor`, `CalibratedClassifierCV`, `OneVsRestClassifier` (multiclass `ovr_sigmoid`, multilabel independent `sigmoid`, binary `[1 - p, p]`), OvO multi-class `SVC`, multi-output `KernelRidge`, and `GaussianProcessRegressor` (ARD, `ConstantKernel`, `WhiteKernel`, `normalize_y`).
+- `src/kernelexplain/adapters.py` — `from_sklearn()`, `to_kernel_model()`. Unwraps `Pipeline` scalers, `TransformedTargetRegressor`, `CalibratedClassifierCV`, `OneVsRestClassifier` (multiclass `ovr_sigmoid`, multilabel independent `sigmoid`, binary `[1 - p, p]`), OvO multi-class `SVC`, multi-output `KernelRidge`, and `GaussianProcessRegressor` (ARD, `ConstantKernel`, `WhiteKernel`, `normalize_y`).
 - `src/kernelexplain/kernels.py` — Core attribution engine, `KernelExplainer` (persistent device-resident weights + `sv_chunk` + scoped `tf32`), and stateless `explain()`.
 - `src/kernelexplain/sequence.py` — One-hot sequence `explain_sequence()`, single-pass 3-GEMM `ism_sequence()`, `uniform_sequence_baseline()`, and `dinuc_shuffle()`.
 - `src/kernelexplain/backends/__init__.py` — Backend (`auto`/`cpu`/`cupy`) and dtype (`auto`/`float64`/`float32`) dispatch, `CUPY_CACHE_DIR` fallback.

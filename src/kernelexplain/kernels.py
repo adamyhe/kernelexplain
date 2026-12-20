@@ -1287,7 +1287,7 @@ def explain(
 
     Parameters
     ----------
-    model : KernelModel | sklearn/cuML estimator | Pipeline | HarpeSVR
+    model : KernelModel | sklearn/cuML estimator | Pipeline
         Fitted kernel machine (auto-converted via :func:`~kernelexplain.adapters.to_kernel_model`).
     X : array-like of shape ``(N, D)`` or ``(D,)``
         Input samples in raw feature space.

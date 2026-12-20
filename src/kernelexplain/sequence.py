@@ -278,7 +278,7 @@ def explain_sequence(
     dtype: DTypeName | np.dtype | type = "auto",
     batch_size: int = 512,
 ) -> np.ndarray:
-    """Exact single-pass DeepLIFT / GkmExplain sequence attribution ``[N, A, L]`` for any alphabet.
+    """Exact single-pass DeepLIFT sequence attribution ``[N, A, L]`` for any alphabet.
 
     Uses batched BLAS GEMMs across queries/references (NumPy CPU or CuPy CUDA GPU).
     Supports ``reference="uniform"`` (analytical uniform expectation, exact zero-mean

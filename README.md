@@ -1,6 +1,6 @@
 # kernelexplain
 
-**Exact, closed-form, zero-quadrature feature attribution** for kernel Support Vector Machines (`SVC`, `SVR`, `NuSVC`, `NuSVR`), `KernelRidge`, `GaussianProcessRegressor`, RAPIDS `cuML`, and `HarpeSVR`.
+**Exact, closed-form, zero-quadrature feature attribution** for kernel Support Vector Machines (`SVC`, `SVR`, `NuSVC`, `NuSVR`), `KernelRidge`, `GaussianProcessRegressor`, and RAPIDS `cuML`.
 
 Instead of noisy Monte Carlo sampling (`KernelSHAP`) or 100-step numerical Riemann sums (`IntegratedGradients`), `kernelexplain` evaluates the exact path integral and DeepLIFT/ISM attributions analytically in a **single BLAS matrix multiplication**—typically **100–1000× faster** with exact completeness to machine precision (`~1e-14`).
 
@@ -14,10 +14,10 @@ Instead of noisy Monte Carlo sampling (`KernelSHAP`) or 100-step numerical Riema
 - **Exact Single-Step DeepLIFT (`method="deeplift"`):** Closed-form distance-space secant attribution for all 7 kernel families.
 - **Exact Polynomial-Time Interventional Shapley (`method="shapley"`):** Zero-variance exact Shapley values (`~1e-15` vs $2^D$ enumeration) for **RBF**, **Laplacian** (including ARD weights), **Linear**, and arbitrary-degree **Polynomial** kernels via the Beta-integral generating-polynomial identity (4-GEMM closed form for cubic; parallel Numba CPU & fused CuPy CUDA).
 - **Parallel Numba + BLAS CPU & fused CuPy CUDA GPU acceleration (`backend="auto" | "cpu" | "cupy"`):** Chunked BLAS/cuBLAS GEMMs plus fused Numba CPU and CuPy CUDA kernels for RBF/RQ/Matérn IG and zero-3D-tensor Laplacian DeepLIFT (and `O(D log D)` parallel Numba Laplacian IG).
-- **Drop-in `scikit-learn` & `HarpeSVR` adapters:** Automatically unwraps `Pipeline` scalers (`StandardScaler`, `MinMaxScaler`, `RobustScaler`), `TransformedTargetRegressor` (`log1p`/`expm1`, custom links), `CalibratedClassifierCV(..., method="sigmoid", ensemble=False)`, `SVC(probability=True)` Platt scaling, multi-class OvO / `OneVsRestClassifier`, multi-output `KernelRidge`, and `GaussianProcessRegressor` (`normalize_y=True`, `ConstantKernel`, `WhiteKernel`, ARD kernels).
+- **Drop-in `scikit-learn` & `cuML` adapters:** Automatically unwraps `Pipeline` scalers (`StandardScaler`, `MinMaxScaler`, `RobustScaler`), `TransformedTargetRegressor` (`log1p`/`expm1`, custom links), `CalibratedClassifierCV(..., method="sigmoid", ensemble=False)`, `SVC(probability=True)` Platt scaling, multi-class OvO / `OneVsRestClassifier`, multi-output `KernelRidge`, and `GaussianProcessRegressor` (`normalize_y=True`, `ConstantKernel`, `WhiteKernel`, ARD kernels).
 - **Sequence & Categorical Specialization (`explain_sequence`, `ism_sequence`, `dinuc_shuffle`):**
   - Exact single-pass *in silico* mutagenesis (`[N, A, L]`) for **all 7 kernel types** and **any alphabet** (DNA, RNA, 20-aa protein, general categoricals).
-  - Exact GkmExplain/DeepLIFT importance & zero-mean hypothetical scores (TF-MoDISco compatible) against `"uniform"`, `"dinuc_shuffle"` (Altschul–Erickson), or WT references.
+  - Exact DeepLIFT importance & zero-mean hypothetical scores (TF-MoDISco compatible) against `"uniform"`, `"dinuc_shuffle"` (Altschul–Erickson), or WT references.
 
 ## Installation
 
@@ -83,7 +83,7 @@ For apples-to-apples **exact interventional Shapley values** ([`benchmarks/shapl
 ![Stiff-gamma accuracy benchmark](benchmarks/results/stiff_gamma_accuracy.png)
 
 Executed example notebooks with figures in [`examples/`](examples/):
-- [`examples/01_method_comparison_and_or_xor.ipynb`](examples/01_method_comparison_and_or_xor.ipynb) — DeepLIFT/GkmExplain-style comparison of **IG vs. DeepLIFT vs. Exact Shapley vs. ISM vs. Grad×Input** on 2D `OR`/`AND`/`XOR` gates, an asymmetric 2-SV RBF landscape, a 6-feature clinical tabular saturation + synergy model (`3-way OR` biomarkers + `2-way AND` drug toxicity), and redundant vs. cooperative DNA motifs.
+- [`examples/01_method_comparison_and_or_xor.ipynb`](examples/01_method_comparison_and_or_xor.ipynb) — DeepLIFT-style comparison of **IG vs. DeepLIFT vs. Exact Shapley vs. ISM vs. Grad×Input** on 2D `OR`/`AND`/`XOR` gates, an asymmetric 2-SV RBF landscape, a 6-feature clinical tabular saturation + synergy model (`3-way OR` biomarkers + `2-way AND` drug toxicity), and redundant vs. cooperative DNA motifs.
 - [`examples/02_breast_cancer_svc.ipynb`](examples/02_breast_cancer_svc.ipynb) — Calibrated RBF SVC pipeline (margin & Platt probability space, `2.2e-14` completeness, beeswarm plot, plus a real-world malignant tumor saturation case study where ISM drops by >1,200× and Grad×Input by >4,700×).
 - [`examples/03_california_housing_svr.ipynb`](examples/03_california_housing_svr.ipynb) — ~10k-SV RBF SVR with `StandardScaler` + `log1p`/`expm1` target transform (`62 ms` CUDA vs `22.7 s` `unifiedig`), California coastal location attribution map, and income dependence plot.
 - [`examples/04_diabetes_gp_and_laplacian.ipynb`](examples/04_diabetes_gp_and_laplacian.ipynb) — ARD Matérn-1.5 `GaussianProcessRegressor` (ARD $1/\ell_j$ vs. exact IG) + exact `O(D log D)` Laplacian `KernelRidge` (IG, DeepLIFT, & Shapley).
