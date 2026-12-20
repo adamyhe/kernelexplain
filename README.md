@@ -27,14 +27,13 @@ Instead of noisy Monte Carlo sampling (`KernelSHAP`) or 100-step numerical Riema
 
 ```bash
 pip install kernelexplain
-pip install "kernelexplain[sklearn]"  # optional scikit-learn adapter support
 pip install "kernelexplain[gpu]"      # optional CuPy CUDA 12 GPU acceleration (Linux)
 ```
 
 For local development:
 
 ```bash
-pip install -e ".[dev]"
+uv sync --group dev
 ```
 
 ## Quickstart

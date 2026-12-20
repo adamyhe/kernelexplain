@@ -186,3 +186,58 @@ def test_dinuc_shuffle_invariants_and_reproducibility(alphabet: str, seq: str) -
         assert s[-1] == seq[-1]
         assert Counter(s[i : i + 2] for i in range(len(s) - 1)) == ref_dinucs
     assert len(set(shuf1)) > 1
+
+
+def test_dinuc_shuffle_wilson_exact_uniformity_and_large_alphabet() -> None:
+    from collections import Counter
+
+    # 1. Enumerate every valid dinucleotide-preserving shuffle for a nontrivial
+    # sequence with multiple spanning arborescences and self-loops, then verify
+    # Wilson's algorithm samples uniformly over all of them.
+    seq = "AACGACGTCA"
+    ref_dinucs = Counter(seq[i : i + 2] for i in range(len(seq) - 1))
+
+    valid: set[str] = set()
+
+    def _dfs(path: list[str], remaining: Counter[str]) -> None:
+        if len(path) == len(seq):
+            if path[-1] == seq[-1]:
+                valid.add("".join(path))
+            return
+        cur = path[-1]
+        for nxt in "ACGT":
+            edge = cur + nxt
+            if remaining[edge] > 0:
+                remaining[edge] -= 1
+                path.append(nxt)
+                _dfs(path, remaining)
+                path.pop()
+                remaining[edge] += 1
+
+    _dfs([seq[0]], Counter(ref_dinucs))
+    assert len(valid) >= 6
+
+    n_draws = 20_000
+    draws = ke.dinuc_shuffle(seq, alphabet="ACGT", n_shuffles=n_draws, random_state=123)
+    counts = Counter(draws)
+    assert set(counts.keys()) == valid
+    expected = n_draws / len(valid)
+    # Pearson chi-squared goodness-of-fit against exact uniform 1 / |valid|
+    chi2 = sum((counts[s] - expected) ** 2 / expected for s in valid)
+    df = len(valid) - 1
+    assert chi2 < df + 6.0 * np.sqrt(2.0 * df)
+
+    # 2. Weakly connected 20-aa protein (two 10-aa domains linked by a single bridge):
+    # naive rejection sampling stalls exponentially here, while Wilson finishes instantly.
+    aa = "ACDEFGHIKLMNPQRSTVWY"
+    dom1 = aa[:10]
+    dom2 = aa[10:]
+    clustered_prot = (dom1 * 8) + (dom2 * 8)
+    prot_shufs = ke.dinuc_shuffle(clustered_prot, alphabet=aa, n_shuffles=20, random_state=99)
+    prot_dinucs = Counter(clustered_prot[i : i + 2] for i in range(len(clustered_prot) - 1))
+    assert len(prot_shufs) == 20
+    for s in prot_shufs:
+        assert len(s) == len(clustered_prot)
+        assert s[0] == clustered_prot[0]
+        assert s[-1] == clustered_prot[-1]
+        assert Counter(s[i : i + 2] for i in range(len(s) - 1)) == prot_dinucs
