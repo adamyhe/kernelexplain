@@ -54,12 +54,14 @@ class KernelSpec:
             object.__setattr__(self, "feature_weights", w)
 
     def eval_gram(self, x: np.ndarray, s: np.ndarray) -> np.ndarray:
-        """Evaluate exact kernel matrix ``K[len(x), len(s)]`` in float64."""
-        x64 = np.asarray(x, dtype=np.float64)
-        s64 = np.asarray(s, dtype=np.float64)
+        """Evaluate kernel matrix ``K[len(x), len(s)]`` in float64 (with fp32 GEMM if ``s`` is fp32)."""
+        use_f32 = np.asarray(s).dtype == np.float32
+        gemm_dt = np.float32 if use_f32 else np.float64
+        x_g = np.asarray(x, dtype=gemm_dt)
+        s_g = np.asarray(s, dtype=gemm_dt)
 
         if self.kind in ("linear", "poly", "sigmoid"):
-            dot = x64 @ s64.T
+            dot = np.asarray(x_g @ s_g.T, dtype=np.float64)
             if self.kind == "linear":
                 return self.scale * dot
             if self.kind == "poly":
@@ -68,7 +70,7 @@ class KernelSpec:
 
         if self.kind == "laplacian":
             # |x - s| L1 distance with optional per-feature weights
-            diff = np.abs(x64[:, None, :] - s64[None, :, :])
+            diff = np.abs(x_g[:, None, :].astype(np.float64) - s_g[None, :, :].astype(np.float64))
             if self.feature_weights is not None:
                 d1 = np.einsum("nsd,d->ns", diff, self.feature_weights)
             else:
@@ -77,19 +79,19 @@ class KernelSpec:
 
         # Weighted squared Euclidean distance for RBF, RQ, Matérn
         if self.feature_weights is not None:
-            sw = np.sqrt(self.feature_weights)
-            xw = x64 * sw
-            sw_s = s64 * sw
+            sw = np.sqrt(self.feature_weights).astype(gemm_dt)
+            xw = x_g * sw
+            sw_s = s_g * sw
             d2 = (
-                np.sum(xw * xw, axis=1, keepdims=True)
-                + np.sum(sw_s * sw_s, axis=1)[None, :]
-                - 2.0 * (xw @ sw_s.T)
+                np.sum(xw.astype(np.float64) ** 2, axis=1, keepdims=True)
+                + np.sum(sw_s.astype(np.float64) ** 2, axis=1)[None, :]
+                - 2.0 * np.asarray(xw @ sw_s.T, dtype=np.float64)
             )
         else:
             d2 = (
-                np.sum(x64 * x64, axis=1, keepdims=True)
-                + np.sum(s64 * s64, axis=1)[None, :]
-                - 2.0 * (x64 @ s64.T)
+                np.sum(x_g.astype(np.float64) ** 2, axis=1, keepdims=True)
+                + np.sum(s_g.astype(np.float64) ** 2, axis=1)[None, :]
+                - 2.0 * np.asarray(x_g @ s_g.T, dtype=np.float64)
             )
         np.maximum(d2, 0.0, out=d2)
 
@@ -131,7 +133,9 @@ class KernelModel:
     squeeze_output: bool = True
 
     def __post_init__(self) -> None:
-        self.support_vectors = np.ascontiguousarray(self.support_vectors, dtype=np.float64)
+        sv_arr = np.asarray(self.support_vectors)
+        sv_dt = np.float32 if sv_arr.dtype == np.float32 else np.float64
+        self.support_vectors = np.ascontiguousarray(sv_arr, dtype=sv_dt)
         if self.support_vectors.ndim != 2:
             raise ValueError(
                 f"support_vectors must be 2D (n_sv, n_features), got {self.support_vectors.shape}."
@@ -159,6 +163,10 @@ class KernelModel:
                 f"feature_weights length {self.kernel.feature_weights.shape[0]} "
                 f"!= n_features {self.n_features}."
             )
+
+    @property
+    def sv_dtype(self) -> np.dtype:
+        return self.support_vectors.dtype
 
     @property
     def n_support(self) -> int:

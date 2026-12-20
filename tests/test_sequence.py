@@ -87,10 +87,24 @@ def test_sequence_ism_and_explain_all_kernels_dna(kernel: KernelSpec) -> None:
             ke.ism_sequence(km, seqs, alphabet="ACGT", backend="cupy"), ism, rtol=1e-11, atol=1e-11
         )
         np.testing.assert_allclose(
+            ke.ism_sequence(km, seqs, alphabet="ACGT", backend="cupy", dtype="float32"),
+            ism,
+            rtol=1e-4,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
             ke.explain_sequence(km, seqs, alphabet="ACGT", mode="hypothetical", backend="cupy"),
             hyp,
             rtol=1e-11,
             atol=1e-11,
+        )
+        np.testing.assert_allclose(
+            ke.explain_sequence(
+                km, seqs, alphabet="ACGT", mode="hypothetical", backend="cupy", dtype="float32"
+            ),
+            hyp,
+            rtol=1e-4,
+            atol=1e-5,
         )
         np.testing.assert_allclose(
             ke.explain_sequence(
@@ -106,6 +120,22 @@ def test_sequence_ism_and_explain_all_kernels_dna(kernel: KernelSpec) -> None:
             imp_shuf,
             rtol=1e-11,
             atol=1e-11,
+        )
+        np.testing.assert_allclose(
+            ke.explain_sequence(
+                km,
+                seqs,
+                alphabet="ACGT",
+                mode="importance",
+                reference="dinuc_shuffle",
+                n_shuffles=6,
+                random_state=5,
+                backend="cupy",
+                dtype="float32",
+            ),
+            imp_shuf,
+            rtol=1e-4,
+            atol=1e-5,
         )
 
 

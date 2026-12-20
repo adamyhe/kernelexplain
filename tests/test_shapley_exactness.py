@@ -94,6 +94,16 @@ def test_exact_shapley_matches_brute_force_2_to_d(kernel: KernelSpec) -> None:
     if ke.cupy_available():
         p_cp = ke.explain(km, x_batch, reference=r_batch, method="shapley", backend="cupy", batch_size=12)
         np.testing.assert_allclose(p_cp, p_cpu_big, rtol=1e-11, atol=1e-11)
+        p_cp_f32 = ke.explain(
+            km,
+            x_batch,
+            reference=r_batch,
+            method="shapley",
+            backend="cupy",
+            dtype="float32",
+            batch_size=12,
+        )
+        np.testing.assert_allclose(p_cp_f32, p_cpu_big, rtol=1e-4, atol=1e-5)
 
 
 def test_shapley_sklearn_pipeline_and_shap_parity() -> None:
@@ -139,3 +149,55 @@ def test_shapley_rejects_non_factorizing_kernels_clearly(kernel: KernelSpec) -> 
     )
     with pytest.raises(ValueError, match="method='shapley'"):
         ke.explain(km, rng.normal(size=(2, 4)), reference="zero", method="shapley")
+
+
+def test_shapley_output_link_validation_affine_and_rescale() -> None:
+    rng = np.random.default_rng(13)
+    n_sv, n_feat = 12, 5
+    sv = rng.normal(size=(n_sv, n_feat))
+    dc = rng.normal(scale=1.2, size=(2, n_sv))
+    b = np.array([0.1, -0.3])
+    x = rng.normal(size=n_feat)
+    r = rng.normal(size=n_feat)
+
+    # 1. Affine link: exact in space="output"
+    y_scale = np.array([2.5, -1.5])
+    y_center = np.array([1.0, 0.5])
+    km_aff = KernelModel(
+        sv,
+        dc,
+        b,
+        KernelSpec(kind="rbf", gamma=0.4),
+        output_link=ke.OutputLink(kind="affine", y_scale=y_scale, y_center=y_center),
+        squeeze_output=False,
+    )
+    phi_aff = ke.explain(km_aff, x, reference=r, method="shapley", space="output")
+    expected_aff = _brute_force_shapley(km_aff, x, r) * y_scale[:, None]
+    np.testing.assert_allclose(phi_aff, expected_aff, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(
+        phi_aff.sum(axis=1), km_aff.predict(x)[0] - km_aff.predict(r)[0], rtol=1e-11, atol=1e-11
+    )
+
+    # 2. Nonlinear uncoupled link: space="output" raises clearly; space="linear" and "output_rescale" work
+    km_sig = KernelModel(
+        sv,
+        dc[:1],
+        b[:1],
+        KernelSpec(kind="rbf", gamma=0.4),
+        output_link=ke.OutputLink(kind="sigmoid", platt_a=2.0, platt_b=0.1),
+        squeeze_output=True,
+    )
+    with pytest.raises(ValueError, match="output_rescale"):
+        ke.explain(km_sig, x, reference=r, method="shapley", space="output")
+
+    phi_lin = ke.explain(km_sig, x, reference=r, method="shapley", space="linear")
+    np.testing.assert_allclose(phi_lin, _brute_force_shapley(km_sig, x, r)[0], rtol=1e-11, atol=1e-11)
+
+    phi_res = ke.explain(km_sig, x, reference=r, method="shapley", space="output_rescale")
+    mult = float(
+        km_sig.output_link.rescale_multiplier(km_sig.predict_linear(x), km_sig.predict_linear(r))[0, 0]
+    )
+    np.testing.assert_allclose(phi_res, phi_lin * mult, rtol=1e-12, atol=1e-12)
+    assert float(phi_res.sum()) == pytest.approx(
+        float(km_sig.predict(x)[0] - km_sig.predict(r)[0]), rel=1e-11, abs=1e-11
+    )

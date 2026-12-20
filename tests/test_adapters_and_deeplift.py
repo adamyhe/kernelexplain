@@ -220,3 +220,118 @@ def test_calibrated_classifier_cv_sigmoid_exact_probability_completeness() -> No
     phi = ke.explain(cal, x_te, reference=ref, method="ig", output="probability")
     diff_p = cal.predict_proba(x_te)[:, 1] - cal.predict_proba(ref[None, :])[0, 1]
     np.testing.assert_allclose(phi.sum(axis=1), diff_p, rtol=1e-11, atol=1e-11)
+
+
+def test_one_vs_rest_probability_multiclass_multilabel_and_binary() -> None:
+    rng = np.random.default_rng(29)
+    x = rng.normal(0.0, 1.0, size=(150, 5))
+    x_tr, x_te = x[:120], x[120:130]
+    ref = x_tr.mean(axis=0)
+
+    # 1. Single-label multiclass OvR with CalibratedClassifierCV (exact row-normalized probabilities)
+    y_mc = np.digitize(x[:, 0] + 0.7 * x[:, 1], [-0.4, 0.4])
+    ovr_cal = OneVsRestClassifier(
+        CalibratedClassifierCV(
+            SVC(kernel="rbf", C=2.0, gamma=0.3), method="sigmoid", ensemble=False
+        )
+    )
+    ovr_cal.fit(x_tr, y_mc[:120])
+    km_cal = ke.from_sklearn(ovr_cal, output="probability")
+    assert km_cal.output_link.kind == "ovr_sigmoid"
+    np.testing.assert_allclose(
+        km_cal.predict(x_te), ovr_cal.predict_proba(x_te), rtol=1e-11, atol=1e-11
+    )
+
+    phi_ig = ke.explain(ovr_cal, x_te, reference=ref, method="ig", output="probability")
+    diff_p = ovr_cal.predict_proba(x_te) - ovr_cal.predict_proba(ref[None, :])
+    np.testing.assert_allclose(phi_ig.sum(axis=2), diff_p, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(phi_ig.sum(axis=1), 0.0, atol=1e-10)
+
+    # Coupled link rejects elementwise DeepLIFT/Shapley in space="output", allows space="linear"
+    with pytest.raises(ValueError, match="ovr_sigmoid"):
+        ke.explain(ovr_cal, x_te, reference=ref, method="deeplift", output="probability")
+    with pytest.raises(ValueError, match="linear/affine"):
+        ke.explain(ovr_cal, x_te, reference=ref, method="shapley", output="probability")
+    phi_lin_shap = ke.explain(
+        ovr_cal, x_te[:2], reference=ref, method="shapley", space="linear", output="probability"
+    )
+    np.testing.assert_allclose(
+        phi_lin_shap.sum(axis=2),
+        km_cal.predict_linear(x_te[:2]) - km_cal.predict_linear(ref[None, :]),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # 2. Single-label multiclass OvR with SVC(probability=True) (previously had ~0.34 error!)
+    ovr_svc = OneVsRestClassifier(
+        SVC(kernel="rbf", C=2.0, gamma=0.3, probability=True, random_state=42)
+    )
+    ovr_svc.fit(x_tr, y_mc[:120])
+    km_svc = ke.from_sklearn(ovr_svc, output="probability")
+    np.testing.assert_allclose(
+        km_svc.predict(x_te), ovr_svc.predict_proba(x_te), rtol=2e-2, atol=1e-2
+    )
+
+    # 3. Multilabel OvR: independent per-class sigmoids (NOT row-normalized)
+    y_ml = np.column_stack(
+        [(x[:, 0] + x[:, 1] > 0.0).astype(int), (x[:, 2] - x[:, 3] > 0.2).astype(int)]
+    )
+    ovr_ml = OneVsRestClassifier(
+        CalibratedClassifierCV(
+            SVC(kernel="rbf", C=2.0, gamma=0.3), method="sigmoid", ensemble=False
+        )
+    )
+    ovr_ml.fit(x_tr, y_ml[:120])
+    km_ml = ke.from_sklearn(ovr_ml, output="probability")
+    assert km_ml.output_link.kind == "sigmoid"
+    np.testing.assert_allclose(
+        km_ml.predict(x_te), ovr_ml.predict_proba(x_te), rtol=1e-11, atol=1e-11
+    )
+    for m in ("ig", "deeplift"):
+        phi_ml = ke.explain(ovr_ml, x_te, reference=ref, method=m, output="probability")
+        np.testing.assert_allclose(
+            phi_ml.sum(axis=2),
+            ovr_ml.predict_proba(x_te) - ovr_ml.predict_proba(ref[None, :]),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+    # 4. Binary OvR (1 underlying estimator, 2-column predict_proba [1-p, p])
+    y_bin = (x[:, 0] + 0.5 * x[:, 1] > 0.0).astype(int)
+    ovr_bin = OneVsRestClassifier(
+        CalibratedClassifierCV(
+            SVC(kernel="rbf", C=2.0, gamma=0.3), method="sigmoid", ensemble=False
+        )
+    )
+    ovr_bin.fit(x_tr, y_bin[:120])
+    km_bin = ke.from_sklearn(ovr_bin, output="probability")
+    np.testing.assert_allclose(
+        km_bin.predict(x_te), ovr_bin.predict_proba(x_te), rtol=1e-11, atol=1e-11
+    )
+    phi_bin = ke.explain(ovr_bin, x_te, reference=ref, method="ig", output="probability")
+    np.testing.assert_allclose(
+        phi_bin.sum(axis=2),
+        ovr_bin.predict_proba(x_te) - ovr_bin.predict_proba(ref[None, :]),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+
+def test_transformed_target_regressor_multioutput_standard_scaler() -> None:
+    x, y = _make_reg_data()
+    y_multi = np.column_stack([2.0 * y + 5.0, -3.0 * y - 2.0])
+    ttr = TransformedTargetRegressor(
+        regressor=KernelRidge(alpha=1.0, kernel="rbf", gamma=0.2),
+        transformer=StandardScaler(),
+    )
+    ttr.fit(x[:80], y_multi[:80])
+    x_te = x[80:86]
+    ref = x[:80].mean(axis=0)
+
+    km = ke.from_sklearn(ttr)
+    np.testing.assert_allclose(km.predict(x_te), ttr.predict(x_te), rtol=1e-11, atol=1e-11)
+    for m in ("ig", "deeplift", "shapley"):
+        phi = ke.explain(ttr, x_te, reference=ref, method=m, space="output")
+        np.testing.assert_allclose(
+            phi.sum(axis=2), ttr.predict(x_te) - ttr.predict(ref[None, :]), rtol=1e-10, atol=1e-10
+        )
